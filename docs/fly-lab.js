@@ -1,8 +1,9 @@
 /* Fly Analysis tab — hourly parquet folders, day A/B smile / fly / spread compare. */
 (function () {
-  const READY = "raw-viewer-v1";
+  const READY = "both-sides-v1";
   const LIVE_PATH_KEY = "flyLiveFolderPath";
   const HOLD_COLORS = ["#58a6ff", "#3dba7a", "#d29922", "#a371f7", "#f0883e", "#f85149", "#39c5cf", "#db61a2", "#7ee787", "#79c0ff", "#d2a8ff"];
+  const SIDE_COLORS = { call: "#58a6ff", put: "#f0883e" };
   const RAW_DEFAULT_COLS = [
     "time", "expiry", "strike", "underlying", "atm", "dte",
     "call_price", "put_price", "call_iv", "put_iv", "call_delta", "put_delta", "contract",
@@ -26,7 +27,7 @@
     metaB: null,
     wing: 100,
     spreadWidth: 100,
-    side: "call",
+    side: "call", // call | put | both
     align: "offset",
     focusStrike: null,
     compare: null,
@@ -38,6 +39,7 @@
     holdExpiryMode: "target",
     holdExpiry: "",
     holdMeta: null,
+    holdSide: "call", // call | put | both
     holdFocusStrike: "all", // "all" or numeric K/offset
     holdPath: null,
     holdVisible: {}, // hold_day -> boolean (default all true)
@@ -386,6 +388,7 @@
             <select id="fhSide">
               <option value="call">Calls</option>
               <option value="put">Puts</option>
+              <option value="both">Both</option>
             </select>
           </label>
           <label>Align structures
@@ -898,19 +901,33 @@
     el("fhExpiry").disabled = state.holdExpiryMode === "target";
   }
 
+  function activeHoldSide() {
+    if (el("fhSide") && el("fhSide").value) state.holdSide = el("fhSide").value;
+    return state.holdSide || "call";
+  }
+
+  function holdSideList() {
+    return activeHoldSide() === "both" ? ["call", "put"] : [activeHoldSide()];
+  }
+
   function holdSideRows(dayPack, key) {
-    const side = state.side === "both" ? "call" : state.side;
-    // hold panel uses fhSide; mirror into a local side if present
-    const holdSide = el("fhSide") ? el("fhSide").value : side;
-    return (dayPack[holdSide + "_" + key] || []).map((r) => ({ ...r, side: holdSide }));
+    const sides = holdSideList();
+    return sides.flatMap((side) =>
+      (dayPack[side + "_" + key] || []).map((r) => ({ ...r, side }))
+    );
+  }
+
+  function sideDash(side) {
+    return side === "put" ? "dot" : "solid";
   }
 
   function holdAlign() {
     return el("fhAlign") ? el("fhAlign").value : state.align;
   }
 
-  function findHoldStructure(dayPack, kind, focus) {
-    const rows = holdSideRows(dayPack, kind === "fly" ? "flies" : "spreads");
+  function findHoldStructure(dayPack, kind, focus, side) {
+    let rows = holdSideRows(dayPack, kind === "fly" ? "flies" : "spreads");
+    if (side) rows = rows.filter((r) => r.side === side);
     if (!rows.length) return null;
     const align = holdAlign();
     if (focus == null) return rows[0];
@@ -961,12 +978,14 @@
     const field = holdKeyField(kind);
     const rowsA = holdSideRows(dayA, kind === "fly" ? "flies" : "spreads");
     const mapB = new Map();
-    holdSideRows(dayB, kind === "fly" ? "flies" : "spreads").forEach((r) => mapB.set(Number(r[field]), r));
+    holdSideRows(dayB, kind === "fly" ? "flies" : "spreads").forEach((r) => {
+      mapB.set(`${r.side}:${Number(r[field])}`, r);
+    });
     return rowsA.map((r) => {
       const key = Number(r[field]);
-      const other = mapB.get(key);
-      return other ? { key, a: r, b: other } : null;
-    }).filter(Boolean).sort((x, y) => x.key - y.key);
+      const other = mapB.get(`${r.side}:${key}`);
+      return other ? { key, side: r.side, a: r, b: other } : null;
+    }).filter(Boolean).sort((x, y) => (x.side || "").localeCompare(y.side || "") || x.key - y.key);
   }
 
   function isAllStrikes() {
@@ -1124,10 +1143,12 @@
     if (el("fhAllBlock")) el("fhAllBlock").style.display = allMode ? "" : "none";
     if (el("fhOneBlock")) el("fhOneBlock").style.display = allMode ? "none" : "";
 
+    const sideMode = activeHoldSide();
     el("fhSummary").innerHTML = [
       ["Entry", path.start_date],
       ["Locked expiry", path.locked_expiry],
       ["Hour", path.hour],
+      ["Side", sideMode === "both" ? "Calls + Puts" : sideMode],
       ["Hold days", `${path.hold_days_available} / ${path.hold_days_requested}`],
       ["Visible on charts", `${visible.length}/${days.length}`],
       ["Pair", `${dayLabel(fromDay)} → ${dayLabel(toDay)}`],
@@ -1215,30 +1236,43 @@
     }
 
     if (allMode) {
-      // Overlay fly/spread premiums for all visible days
-      const flyOverlay = visible.map((d) => {
-        const rows = structureSeries(d, "fly").slice().sort((a, b) => structureKey(a, "fly") - structureKey(b, "fly"));
+      const sides = holdSideList();
+      // Overlay fly/spread premiums for all visible days (split call/put when Both)
+      const flyOverlay = visible.flatMap((d) => sides.map((side) => {
+        const rows = structureSeries(d, "fly")
+          .filter((r) => r.side === side)
+          .slice()
+          .sort((a, b) => structureKey(a, "fly") - structureKey(b, "fly"));
+        const dayColor = HOLD_COLORS[days.indexOf(d) % HOLD_COLORS.length];
         return {
           x: rows.map((r) => structureKey(r, "fly")),
           y: rows.map((r) => r.prem),
           mode: "lines+markers",
-          name: dayLabel(d),
-          line: { color: HOLD_COLORS[days.indexOf(d) % HOLD_COLORS.length] },
+          name: sideMode === "both" ? `${dayLabel(d)} ${side}` : dayLabel(d),
+          line: { color: sideMode === "both" ? SIDE_COLORS[side] : dayColor, dash: sideDash(side) },
         };
-      });
-      plot("fhFlyCurve", flyOverlay, "Fly premium overlay (all toggled days)", xLabelHold, "Premium");
+      }));
+      plot("fhFlyCurve", flyOverlay,
+        sideMode === "both" ? "Fly premium overlay (call solid / put dotted)" : "Fly premium overlay (all toggled days)",
+        xLabelHold, "Premium");
 
-      const sprOverlay = visible.map((d) => {
-        const rows = structureSeries(d, "spread").slice().sort((a, b) => structureKey(a, "spread") - structureKey(b, "spread"));
+      const sprOverlay = visible.flatMap((d) => sides.map((side) => {
+        const rows = structureSeries(d, "spread")
+          .filter((r) => r.side === side)
+          .slice()
+          .sort((a, b) => structureKey(a, "spread") - structureKey(b, "spread"));
+        const dayColor = HOLD_COLORS[days.indexOf(d) % HOLD_COLORS.length];
         return {
           x: rows.map((r) => structureKey(r, "spread")),
           y: rows.map((r) => r.prem),
           mode: "lines+markers",
-          name: dayLabel(d),
-          line: { color: HOLD_COLORS[days.indexOf(d) % HOLD_COLORS.length] },
+          name: sideMode === "both" ? `${dayLabel(d)} ${side}` : dayLabel(d),
+          line: { color: sideMode === "both" ? SIDE_COLORS[side] : dayColor, dash: sideDash(side) },
         };
-      });
-      plot("fhSpreadCurve", sprOverlay, "Spread premium overlay (all toggled days)", xLabelHold, "Premium");
+      }));
+      plot("fhSpreadCurve", sprOverlay,
+        sideMode === "both" ? "Spread premium overlay (call solid / put dotted)" : "Spread premium overlay (all toggled days)",
+        xLabelHold, "Premium");
 
       if (fromDay && toDay) {
         const flies = matchHoldStructures(fromDay, toDay, "fly");
@@ -1246,8 +1280,11 @@
         const flyDx = flies.map((r) => r.b.prem - r.a.prem);
         const ivDx = flies.map((r) => r.b.iv_fly - r.a.iv_fly);
         const sprDx = spreads.map((r) => r.b.prem - r.a.prem);
+        const barXs = flies.map((r) => sideMode === "both" ? `${r.side}:${r.key}` : r.key);
+        const sprXs = spreads.map((r) => sideMode === "both" ? `${r.side}:${r.key}` : r.key);
         el("fhAllCards").innerHTML = [
           ["Pair", `${dayLabel(fromDay)} → ${dayLabel(toDay)}`],
+          ["Side", sideMode === "both" ? "Calls + Puts" : sideMode],
           ["Fly nodes", flies.length],
           ["Spread nodes", spreads.length],
           ["Mean Δ fly prem", flies.length ? fmt(flyDx.reduce((s, v) => s + v, 0) / flies.length, 3) : "—"],
@@ -1255,11 +1292,11 @@
           ["Mean Δ spread prem", spreads.length ? fmt(sprDx.reduce((s, v) => s + v, 0) / spreads.length, 3) : "—"],
         ].map(([k, v]) => `<span><em>${k}</em>${v}</span>`).join("");
 
-        barPlot("fhFlyBar", flies.map((r) => r.key), flyDx,
+        barPlot("fhFlyBar", barXs, flyDx,
           `Fly premium change bar (${dayLabel(toDay)} − ${dayLabel(fromDay)})`, xLabelHold, "Δ Premium");
-        barPlot("fhIvFlyBar", flies.map((r) => r.key), ivDx,
+        barPlot("fhIvFlyBar", barXs, ivDx,
           `IV fly change bar (${dayLabel(toDay)} − ${dayLabel(fromDay)})`, xLabelHold, "Δ IV fly");
-        barPlot("fhSpreadBar", spreads.map((r) => r.key), sprDx,
+        barPlot("fhSpreadBar", sprXs, sprDx,
           `Spread premium change bar (${dayLabel(toDay)} − ${dayLabel(fromDay)})`, xLabelHold, "Δ Premium");
 
         // Mean day-over-day fly premium change across consecutive visible days
@@ -1281,15 +1318,16 @@
 
         el("fhAllTable").innerHTML = `
           <thead><tr>
-            <th>${xLabelHold}</th>
+            <th>Side</th><th>${xLabelHold}</th>
             <th>Fly ${dayLabel(fromDay)}</th><th>Fly ${dayLabel(toDay)}</th><th>Δ Fly</th>
             <th>IV fly from</th><th>IV fly to</th><th>Δ IV fly</th>
             <th>Spr from</th><th>Spr to</th><th>Δ Spr</th>
             <th>Δ IV gap</th>
           </tr></thead>
           <tbody>${flies.map((fly) => {
-            const spr = spreads.find((s) => s.key === fly.key);
+            const spr = spreads.find((s) => s.key === fly.key && s.side === fly.side);
             return `<tr>
+              <td>${fly.side || ""}</td>
               <td>${fmt(fly.key, 0)}</td>
               <td>${fmt(fly.a.prem, 3)}</td>
               <td>${fmt(fly.b.prem, 3)}</td>
@@ -1309,105 +1347,134 @@
     if (!allMode) {
       const focus = Number(state.holdFocusStrike);
       const pathDays = visible.length ? visible : days;
-      const flySeries = pathDays.map((d) => ({ day: d, row: findHoldStructure(d, "fly", focus) }));
-      const sprSeries = pathDays.map((d) => ({ day: d, row: findHoldStructure(d, "spread", focus) }));
-      const flyOk = flySeries.filter((x) => x.row);
-      const sprOk = sprSeries.filter((x) => x.row);
-      const fromFly = fromDay ? findHoldStructure(fromDay, "fly", focus) : null;
-      const toFly = toDay ? findHoldStructure(toDay, "fly", focus) : null;
-      const fromSpr = fromDay ? findHoldStructure(fromDay, "spread", focus) : null;
-      const toSpr = toDay ? findHoldStructure(toDay, "spread", focus) : null;
+      const sides = holdSideList();
+      const flyTraces = sides.map((side) => {
+        const series = pathDays
+          .map((d) => ({ day: d, row: findHoldStructure(d, "fly", focus, side) }))
+          .filter((x) => x.row);
+        return {
+          x: series.map((x) => x.day.hold_day),
+          y: series.map((x) => x.row.prem),
+          text: series.map((x) => x.day.date),
+          mode: "lines+markers",
+          name: sideMode === "both" ? `Fly ${side}` : "Fly premium",
+          line: { color: SIDE_COLORS[side] || "#58a6ff", dash: sideDash(side) },
+        };
+      });
+      const sprTraces = sides.map((side) => {
+        const series = pathDays
+          .map((d) => ({ day: d, row: findHoldStructure(d, "spread", focus, side) }))
+          .filter((x) => x.row);
+        return {
+          x: series.map((x) => x.day.hold_day),
+          y: series.map((x) => x.row.prem),
+          text: series.map((x) => x.day.date),
+          mode: "lines+markers",
+          name: sideMode === "both" ? `Spread ${side}` : "Spread premium",
+          line: { color: SIDE_COLORS[side] || "#3dba7a", dash: sideDash(side) },
+        };
+      });
+      const ivTraces = sides.map((side) => {
+        const series = pathDays
+          .map((d) => ({ day: d, row: findHoldStructure(d, "fly", focus, side) }))
+          .filter((x) => x.row);
+        return {
+          x: series.map((x) => x.day.hold_day),
+          y: series.map((x) => x.row.iv_fly),
+          text: series.map((x) => x.day.date),
+          mode: "lines+markers",
+          name: sideMode === "both" ? `IV fly ${side}` : "IV fly",
+          line: { color: side === "put" ? "#db61a2" : "#a371f7", dash: sideDash(side) },
+        };
+      });
 
-      el("fhFocusCards").innerHTML = [
+      const cardBits = [
         ["Focus", focus],
         ["Align", holdAlign()],
+        ["Side", sideMode === "both" ? "Calls + Puts" : sideMode],
         ["Pair", `${dayLabel(fromDay)} → ${dayLabel(toDay)}`],
-        ["Fly from", fromFly ? fmt(fromFly.prem, 3) : "—"],
-        ["Fly to", toFly ? fmt(toFly.prem, 3) : "—"],
-        ["Δ Fly (pair)", fromFly && toFly ? fmt(toFly.prem - fromFly.prem, 3) : "—"],
-        ["Δ IV fly (pair)", fromFly && toFly ? fmt(toFly.iv_fly - fromFly.iv_fly, 3) : "—"],
-        ["Δ Spread (pair)", fromSpr && toSpr ? fmt(toSpr.prem - fromSpr.prem, 3) : "—"],
-      ].map(([k, v]) => `<span><em>${k}</em>${v}</span>`).join("");
+      ];
+      sides.forEach((side) => {
+        const fromFly = fromDay ? findHoldStructure(fromDay, "fly", focus, side) : null;
+        const toFly = toDay ? findHoldStructure(toDay, "fly", focus, side) : null;
+        const fromSpr = fromDay ? findHoldStructure(fromDay, "spread", focus, side) : null;
+        const toSpr = toDay ? findHoldStructure(toDay, "spread", focus, side) : null;
+        const tag = sideMode === "both" ? ` ${side}` : "";
+        cardBits.push(
+          [`Fly from${tag}`, fromFly ? fmt(fromFly.prem, 3) : "—"],
+          [`Fly to${tag}`, toFly ? fmt(toFly.prem, 3) : "—"],
+          [`Δ Fly${tag}`, fromFly && toFly ? fmt(toFly.prem - fromFly.prem, 3) : "—"],
+          [`Δ IV fly${tag}`, fromFly && toFly ? fmt(toFly.iv_fly - fromFly.iv_fly, 3) : "—"],
+          [`Δ Spread${tag}`, fromSpr && toSpr ? fmt(toSpr.prem - fromSpr.prem, 3) : "—"],
+        );
+      });
+      el("fhFocusCards").innerHTML = cardBits.map(([k, v]) => `<span><em>${k}</em>${v}</span>`).join("");
 
-      plot("fhFlyPath", [{
-        x: flyOk.map((x) => x.day.hold_day),
-        y: flyOk.map((x) => x.row.prem),
-        text: flyOk.map((x) => x.day.date),
-        mode: "lines+markers",
-        name: "Fly premium",
-        line: { color: "#58a6ff" },
-      }], "Focused fly premium (visible hold days)", "Hold day", "Premium");
+      plot("fhFlyPath", flyTraces, "Focused fly premium (visible hold days)", "Hold day", "Premium");
+      plot("fhIvFlyPath", ivTraces, "Focused IV fly (visible hold days)", "Hold day", "IV fly");
+      plot("fhSpreadPath", sprTraces, "Focused spread premium (visible hold days)", "Hold day", "Premium");
 
-      // Pair bar + consecutive DoD bars for focused strike
-      const focusDod = [];
-      for (let i = 1; i < flyOk.length; i += 1) {
-        focusDod.push({
-          x: `H+${flyOk[i - 1].day.hold_day}→${flyOk[i].day.hold_day}`,
-          y: flyOk[i].row.prem - flyOk[i - 1].row.prem,
-          text: `${flyOk[i - 1].day.date} → ${flyOk[i].day.date}`,
-        });
-      }
-      if (fromFly && toFly) {
-        barPlot("fhFlyPathBar",
-          [`${dayLabel(fromDay)}→${dayLabel(toDay)}`].concat(focusDod.map((r) => r.x)),
-          [toFly.prem - fromFly.prem].concat(focusDod.map((r) => r.y)),
-          "Focused fly: pair change + day-over-day bars", "Step", "Δ Premium",
-          ["selected pair"].concat(focusDod.map((r) => r.text)));
-      } else {
-        barPlot("fhFlyPathBar", focusDod.map((r) => r.x), focusDod.map((r) => r.y),
-          "Focused fly day-over-day bars", "Hold step", "Δ Premium", focusDod.map((r) => r.text));
-      }
-
-      plot("fhIvFlyPath", [{
-        x: flyOk.map((x) => x.day.hold_day),
-        y: flyOk.map((x) => x.row.iv_fly),
-        text: flyOk.map((x) => x.day.date),
-        mode: "lines+markers",
-        name: "IV fly",
-        line: { color: "#a371f7" },
-      }], "Focused IV fly (visible hold days)", "Hold day", "IV fly");
-
-      plot("fhSpreadPath", [{
-        x: sprOk.map((x) => x.day.hold_day),
-        y: sprOk.map((x) => x.row.prem),
-        text: sprOk.map((x) => x.day.date),
-        mode: "lines+markers",
-        name: "Spread premium",
-        line: { color: "#3dba7a" },
-      }], "Focused spread premium (visible hold days)", "Hold day", "Premium");
-
-      const sprDod = [];
-      for (let i = 1; i < sprOk.length; i += 1) {
-        sprDod.push({
-          x: `H+${sprOk[i - 1].day.hold_day}→${sprOk[i].day.hold_day}`,
-          y: sprOk[i].row.prem - sprOk[i - 1].row.prem,
-          text: `${sprOk[i - 1].day.date} → ${sprOk[i].day.date}`,
-        });
-      }
-      if (fromSpr && toSpr) {
-        barPlot("fhSpreadPathBar",
-          [`${dayLabel(fromDay)}→${dayLabel(toDay)}`].concat(sprDod.map((r) => r.x)),
-          [toSpr.prem - fromSpr.prem].concat(sprDod.map((r) => r.y)),
-          "Focused spread: pair change + day-over-day bars", "Step", "Δ Premium",
-          ["selected pair"].concat(sprDod.map((r) => r.text)));
-      } else {
-        barPlot("fhSpreadPathBar", sprDod.map((r) => r.x), sprDod.map((r) => r.y),
-          "Focused spread day-over-day bars", "Hold step", "Δ Premium", sprDod.map((r) => r.text));
-      }
+      // Pair bar + consecutive DoD bars for focused strike (per side when Both)
+      const flyBarX = [];
+      const flyBarY = [];
+      const flyBarT = [];
+      const sprBarX = [];
+      const sprBarY = [];
+      const sprBarT = [];
+      sides.forEach((side) => {
+        const prefix = sideMode === "both" ? `${side} ` : "";
+        const fromFly = fromDay ? findHoldStructure(fromDay, "fly", focus, side) : null;
+        const toFly = toDay ? findHoldStructure(toDay, "fly", focus, side) : null;
+        const fromSpr = fromDay ? findHoldStructure(fromDay, "spread", focus, side) : null;
+        const toSpr = toDay ? findHoldStructure(toDay, "spread", focus, side) : null;
+        const flyOk = pathDays
+          .map((d) => ({ day: d, row: findHoldStructure(d, "fly", focus, side) }))
+          .filter((x) => x.row);
+        const sprOk = pathDays
+          .map((d) => ({ day: d, row: findHoldStructure(d, "spread", focus, side) }))
+          .filter((x) => x.row);
+        if (fromFly && toFly) {
+          flyBarX.push(`${prefix}${dayLabel(fromDay)}→${dayLabel(toDay)}`);
+          flyBarY.push(toFly.prem - fromFly.prem);
+          flyBarT.push(`${side} pair`);
+        }
+        for (let i = 1; i < flyOk.length; i += 1) {
+          flyBarX.push(`${prefix}H+${flyOk[i - 1].day.hold_day}→${flyOk[i].day.hold_day}`);
+          flyBarY.push(flyOk[i].row.prem - flyOk[i - 1].row.prem);
+          flyBarT.push(`${flyOk[i - 1].day.date} → ${flyOk[i].day.date}`);
+        }
+        if (fromSpr && toSpr) {
+          sprBarX.push(`${prefix}${dayLabel(fromDay)}→${dayLabel(toDay)}`);
+          sprBarY.push(toSpr.prem - fromSpr.prem);
+          sprBarT.push(`${side} pair`);
+        }
+        for (let i = 1; i < sprOk.length; i += 1) {
+          sprBarX.push(`${prefix}H+${sprOk[i - 1].day.hold_day}→${sprOk[i].day.hold_day}`);
+          sprBarY.push(sprOk[i].row.prem - sprOk[i - 1].row.prem);
+          sprBarT.push(`${sprOk[i - 1].day.date} → ${sprOk[i].day.date}`);
+        }
+      });
+      barPlot("fhFlyPathBar", flyBarX, flyBarY,
+        "Focused fly: pair change + day-over-day bars", "Step", "Δ Premium", flyBarT);
+      barPlot("fhSpreadPathBar", sprBarX, sprBarY,
+        "Focused spread: pair change + day-over-day bars", "Step", "Δ Premium", sprBarT);
 
       el("fhFocusTable").innerHTML = `
         <thead><tr>
-          <th>Hold day</th><th>Date</th><th>DTE</th><th>Spot</th>
+          <th>Side</th><th>Hold day</th><th>Date</th><th>DTE</th><th>Spot</th>
           <th>Fly prem</th><th>Δ vs from</th><th>Δ vs prev</th><th>IV fly</th>
           <th>Spread prem</th><th>Δ spr vs from</th><th>IV gap</th>
           <th>Centre/Near</th><th>Offset</th>
         </tr></thead>
-        <tbody>${days.map((d, i) => {
-          const fly = findHoldStructure(d, "fly", focus);
-          const spr = findHoldStructure(d, "spread", focus);
-          const prev = i > 0 ? findHoldStructure(days[i - 1], "fly", focus) : null;
+        <tbody>${sides.flatMap((side) => days.map((d, i) => {
+          const fly = findHoldStructure(d, "fly", focus, side);
+          const spr = findHoldStructure(d, "spread", focus, side);
+          const fromFly = fromDay ? findHoldStructure(fromDay, "fly", focus, side) : null;
+          const fromSpr = fromDay ? findHoldStructure(fromDay, "spread", focus, side) : null;
+          const prev = i > 0 ? findHoldStructure(days[i - 1], "fly", focus, side) : null;
           const on = state.holdVisible[String(d.hold_day)] !== false;
           return `<tr style="${on ? "" : "opacity:0.45"}">
+            <td>${side}</td>
             <td>${d.hold_day}</td>
             <td>${d.date}</td>
             <td>${fmt(d.dte, 0)}</td>
@@ -1422,7 +1489,7 @@
             <td>${fly ? fmt(fly.centre, 0) : (spr ? fmt(spr.near, 0) : "—")}</td>
             <td>${fly ? fmt(fly.offset, 0) : (spr ? fmt(spr.offset, 0) : "—")}</td>
           </tr>`;
-        }).join("")}</tbody>`;
+        })).join("")}</tbody>`;
     }
 
     el("fhDaysTable").innerHTML = `
@@ -1457,16 +1524,17 @@
     el("faSmileNote").textContent = strike
       ? "Strike-wise smile: same absolute K matched across dates. Spot move changes moneyness of each strike."
       : "OTM smile vs ATM offset: puts below ATM, calls above ATM. IVs in vol points.";
+    const sideNote = state.side === "both" ? " Showing calls and puts together." : "";
     el("faFlyTitle").textContent = strike ? "Fly premium by fixed strike" : "Fly premium by ATM offset";
-    el("faFlyNote").textContent = strike
+    el("faFlyNote").textContent = (strike
       ? "Same centre strike K on both dates (e.g. 7800 fly). When spot moves, that fixed fly’s premium, IV fly and Greeks change."
-      : "Fly = P(K−h) − 2P(K) + P(K+h). Matched across dates by ATM offset.";
+      : "Fly = P(K−h) − 2P(K) + P(K+h). Matched across dates by ATM offset.") + sideNote;
     el("faSpreadTitle").textContent = strike ? "Vertical spread by fixed near strike" : "Vertical spread by ATM offset";
-    el("faSpreadNote").textContent = strike
+    el("faSpreadNote").textContent = (strike
       ? "Same near strike on both dates. Call: long near / short near+width. Put: long near / short near−width."
-      : "Call debit: long near / short near+width. Put debit: long near / short near−width. Matched by ATM offset.";
+      : "Call debit: long near / short near+width. Put debit: long near / short near−width. Matched by ATM offset.") + sideNote;
     el("faFocusNote").textContent = strike
-      ? `Focus strike tracks one absolute K across A→B: moneyness, smile IV, fly premium / IV fly, and the vertical at that near strike.`
+      ? `Focus strike tracks one absolute K across A→B: moneyness, smile IV, fly premium / IV fly, and the vertical at that near strike.${sideNote}`
       : "Switch Align to “Strike-wise” to lock one absolute K (e.g. 7800) and see how that fly/spread changes when spot moves.";
   }
 
@@ -1484,6 +1552,7 @@
       ["B", `${b.date} ${b.hour}`],
       ["Expiry A", `${a.expiry} (${a.dte} DTE)`],
       ["Expiry B", `${b.expiry} (${b.dte} DTE)`],
+      ["Side", state.side === "both" ? "Calls + Puts" : state.side],
       ["ATM A", a.atm_strike],
       ["ATM B", b.atm_strike],
       ["Align", state.align === "strike" ? "Fixed strike" : "ATM offset"],
@@ -1539,15 +1608,11 @@
       return;
     }
     const k = Number(state.focusStrike);
-    const side = state.side === "both" ? "call" : state.side;
+    const sides = state.side === "both" ? ["call", "put"] : [state.side];
     const fliesA = sideRows(c.date_a, "flies");
     const fliesB = sideRows(c.date_b, "flies");
     const spreadsA = sideRows(c.date_a, "spreads");
     const spreadsB = sideRows(c.date_b, "spreads");
-    const flyA = findByStrike(fliesA, "centre", k, side) || findByStrike(fliesA, "centre", k);
-    const flyB = findByStrike(fliesB, "centre", k, flyA ? flyA.side : side) || findByStrike(fliesB, "centre", k);
-    const sprA = findByStrike(spreadsA, "near", k, side) || findByStrike(spreadsA, "near", k);
-    const sprB = findByStrike(spreadsB, "near", k, sprA ? sprA.side : side) || findByStrike(spreadsB, "near", k);
     const smA = smileAtStrike(c.date_a.smile, k);
     const smB = smileAtStrike(c.date_b.smile, k);
     const spotA = c.date_a.spot;
@@ -1557,7 +1622,7 @@
 
     box.innerHTML = [
       ["Focus K", k],
-      ["Side", (flyA && flyA.side) || (sprA && sprA.side) || side],
+      ["Side", state.side === "both" ? "Calls + Puts" : state.side],
       ["Moneyness A (K−spot)", fmt(k - spotA, 2)],
       ["Moneyness B (K−spot)", fmt(k - spotB, 2)],
       ["Δ moneyness", fmt((k - spotB) - (k - spotA), 2)],
@@ -1568,19 +1633,54 @@
     const rows = [];
     rows.push(["Smile IV", smA ? smA.iv : null, smB ? smB.iv : null, "vol pts"]);
     rows.push(["Smile premium", smA ? smA.prem : null, smB ? smB.prem : null, ""]);
-    rows.push(["Fly premium", flyA ? flyA.prem : null, flyB ? flyB.prem : null, ""]);
-    rows.push(["IV fly", flyA ? flyA.iv_fly : null, flyB ? flyB.iv_fly : null, "vol pts"]);
-    rows.push(["Fly delta", flyA ? flyA.delta : null, flyB ? flyB.delta : null, ""]);
-    rows.push(["Fly vega", flyA ? flyA.vega : null, flyB ? flyB.vega : null, ""]);
-    rows.push(["Fly lower IV", flyA ? flyA.lower_iv : null, flyB ? flyB.lower_iv : null, ""]);
-    rows.push(["Fly mid IV", flyA ? flyA.mid_iv : null, flyB ? flyB.mid_iv : null, ""]);
-    rows.push(["Fly upper IV", flyA ? flyA.upper_iv : null, flyB ? flyB.upper_iv : null, ""]);
-    rows.push(["Spread premium", sprA ? sprA.prem : null, sprB ? sprB.prem : null, ""]);
-    rows.push(["Spread IV gap", sprA ? sprA.iv_gap : null, sprB ? sprB.iv_gap : null, "vol pts"]);
-    rows.push(["Spread near IV", sprA ? sprA.iv_near : null, sprB ? sprB.iv_near : null, ""]);
-    rows.push(["Spread far IV", sprA ? sprA.iv_far : null, sprB ? sprB.iv_far : null, ""]);
-    rows.push(["Spread delta", sprA ? sprA.delta : null, sprB ? sprB.delta : null, ""]);
-    rows.push(["Spread vega", sprA ? sprA.vega : null, sprB ? sprB.vega : null, ""]);
+    sides.forEach((side) => {
+      const flyA = findByStrike(fliesA, "centre", k, side);
+      const flyB = findByStrike(fliesB, "centre", k, side);
+      const sprA = findByStrike(spreadsA, "near", k, side);
+      const sprB = findByStrike(spreadsB, "near", k, side);
+      const tag = state.side === "both" ? ` (${side})` : "";
+      rows.push([`Fly premium${tag}`, flyA ? flyA.prem : null, flyB ? flyB.prem : null, ""]);
+      rows.push([`IV fly${tag}`, flyA ? flyA.iv_fly : null, flyB ? flyB.iv_fly : null, "vol pts"]);
+      rows.push([`Fly delta${tag}`, flyA ? flyA.delta : null, flyB ? flyB.delta : null, ""]);
+      rows.push([`Fly vega${tag}`, flyA ? flyA.vega : null, flyB ? flyB.vega : null, ""]);
+      rows.push([`Spread prem${tag}`, sprA ? sprA.prem : null, sprB ? sprB.prem : null, ""]);
+      rows.push([`IV gap${tag}`, sprA ? sprA.iv_gap : null, sprB ? sprB.iv_gap : null, ""]);
+    });
+    sides.forEach((side) => {
+      const flyA = findByStrike(fliesA, "centre", k, side);
+      const flyB = findByStrike(fliesB, "centre", k, side);
+      const sprA = findByStrike(spreadsA, "near", k, side);
+      const sprB = findByStrike(spreadsB, "near", k, side);
+      const tag = state.side === "both" ? ` (${side})` : "";
+      rows.push([`Fly lower IV${tag}`, flyA ? flyA.lower_iv : null, flyB ? flyB.lower_iv : null, ""]);
+      rows.push([`Fly mid IV${tag}`, flyA ? flyA.mid_iv : null, flyB ? flyB.mid_iv : null, ""]);
+      rows.push([`Fly upper IV${tag}`, flyA ? flyA.upper_iv : null, flyB ? flyB.upper_iv : null, ""]);
+      rows.push([`Spread near IV${tag}`, sprA ? sprA.iv_near : null, sprB ? sprB.iv_near : null, ""]);
+      rows.push([`Spread far IV${tag}`, sprA ? sprA.iv_far : null, sprB ? sprB.iv_far : null, ""]);
+      rows.push([`Spread delta${tag}`, sprA ? sprA.delta : null, sprB ? sprB.delta : null, ""]);
+      rows.push([`Spread vega${tag}`, sprA ? sprA.vega : null, sprB ? sprB.vega : null, ""]);
+    });
+
+    const legRows = sides.map((side) => {
+      const flyA = findByStrike(fliesA, "centre", k, side);
+      const flyB = findByStrike(fliesB, "centre", k, side);
+      const sprA = findByStrike(spreadsA, "near", k, side);
+      const sprB = findByStrike(spreadsB, "near", k, side);
+      const tag = state.side === "both" ? ` (${side})` : "";
+      return `
+          <tr>
+            <td>Fly legs${tag}</td>
+            <td>${flyA ? `${flyA.lower} / ${flyA.centre} / ${flyA.upper}` : "—"}</td>
+            <td>${flyB ? `${flyB.lower} / ${flyB.centre} / ${flyB.upper}` : "—"}</td>
+            <td></td><td></td>
+          </tr>
+          <tr>
+            <td>Spread legs${tag}</td>
+            <td>${sprA ? `${sprA.near} / ${sprA.far}` : "—"}</td>
+            <td>${sprB ? `${sprB.near} / ${sprB.far}` : "—"}</td>
+            <td></td><td></td>
+          </tr>`;
+    }).join("");
 
     detail.innerHTML = `
       <table>
@@ -1600,18 +1700,7 @@
               <td>${unit || ""}</td>
             </tr>`;
           }).join("")}
-          <tr>
-            <td>Fly legs</td>
-            <td>${flyA ? `${flyA.lower} / ${flyA.centre} / ${flyA.upper}` : "—"}</td>
-            <td>${flyB ? `${flyB.lower} / ${flyB.centre} / ${flyB.upper}` : "—"}</td>
-            <td></td><td></td>
-          </tr>
-          <tr>
-            <td>Spread legs</td>
-            <td>${sprA ? `${sprA.near} / ${sprA.far}` : "—"}</td>
-            <td>${sprB ? `${sprB.near} / ${sprB.far}` : "—"}</td>
-            <td></td><td></td>
-          </tr>
+          ${legRows}
         </tbody>
       </table>`;
   }
@@ -2262,7 +2351,11 @@
     };
     el("fhWing").onchange = () => runHoldPath();
     el("fhSpreadWidth").onchange = () => runHoldPath();
-    el("fhSide").onchange = () => { fillHoldFocus(); paintHoldAll(); };
+    el("fhSide").onchange = () => {
+      state.holdSide = el("fhSide").value || "call";
+      fillHoldFocus();
+      paintHoldAll();
+    };
     el("fhAlign").onchange = () => { fillHoldFocus(); paintHoldAll(); };
     el("fhFocusStrike").onchange = () => {
       const raw = el("fhFocusStrike").value;
@@ -2464,6 +2557,8 @@
       root.dataset.ready = READY;
     }
     if (el("faAlign")) el("faAlign").value = state.align;
+    if (el("faSide")) el("faSide").value = state.side;
+    if (el("fhSide")) el("fhSide").value = state.holdSide || "call";
     setView(state.view);
     setRawVisible(state.rawVisible);
     paintRawAll();
