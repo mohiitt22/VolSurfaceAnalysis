@@ -181,6 +181,110 @@ def load_day(folder: Path, day: str) -> pd.DataFrame:
     return _normalize(pd.read_parquet(path))
 
 
+def _cell_json(value):
+    if value is None:
+        return None
+    try:
+        if pd.isna(value):
+            return None
+    except (TypeError, ValueError):
+        pass
+    if isinstance(value, (pd.Timestamp, datetime, np.datetime64)):
+        stamp = pd.Timestamp(value)
+        if pd.isna(stamp):
+            return None
+        return stamp.strftime("%Y-%m-%d %H:%M:%S")
+    if isinstance(value, (np.integer,)):
+        return int(value)
+    if isinstance(value, (np.floating, float)):
+        number = float(value)
+        return None if not np.isfinite(number) else number
+    if isinstance(value, (np.bool_, bool)):
+        return bool(value)
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value if isinstance(value, (str, int)) else str(value)
+
+
+def raw_preview(
+    folder: Path,
+    day: str,
+    *,
+    offset: int = 0,
+    limit: int = 200,
+    hour: str | None = None,
+    expiry: str | None = None,
+    q: str | None = None,
+    strike: float | None = None,
+) -> dict:
+    """Paginated raw parquet rows for desk inspection (analysis source file)."""
+    path = folder / f"{day}.parquet"
+    if not path.exists():
+        raise FileNotFoundError(f"No parquet for {day} in {folder}")
+    frame = pd.read_parquet(path)
+    if "contact" in frame.columns and "contract" not in frame.columns:
+        frame = frame.rename(columns={"contact": "contract"})
+    columns = [str(c) for c in frame.columns.tolist()]
+    work = frame.copy()
+    if "time" in work.columns:
+        work["_time"] = pd.to_datetime(work["time"], errors="coerce")
+        work["_hour"] = work["_time"].map(
+            lambda ts: hour_label(ts) if pd.notna(ts) else None
+        )
+    else:
+        work["_hour"] = None
+    if "expiry" in work.columns:
+        work["_expiry"] = pd.to_datetime(work["expiry"], errors="coerce").dt.strftime("%Y-%m-%d")
+    else:
+        work["_expiry"] = None
+    if "strike" in work.columns:
+        work["strike"] = pd.to_numeric(work["strike"], errors="coerce")
+
+    hours = sorted({h for h in work["_hour"].dropna().unique().tolist()})
+    expiries = sorted({e for e in work["_expiry"].dropna().unique().tolist()})
+
+    if hour:
+        work = work.loc[work["_hour"] == str(hour).strip()]
+    if expiry:
+        work = work.loc[work["_expiry"] == str(expiry).strip()]
+    if strike is not None and "strike" in work.columns:
+        work = work.loc[work["strike"] == float(strike)]
+    if q:
+        needle = str(q).strip().lower()
+        if needle:
+            mask = pd.Series(False, index=work.index)
+            for col in columns:
+                mask = mask | work[col].map(lambda v: needle in str(_cell_json(v)).lower())
+            work = work.loc[mask]
+
+    total = int(len(work))
+    offset = max(0, int(offset or 0))
+    limit = max(1, min(1000, int(limit or 200)))
+    page = work.iloc[offset : offset + limit]
+    rows = []
+    for _, row in page.iterrows():
+        item = {col: _cell_json(row[col]) for col in columns}
+        if "_hour" in work.columns and pd.notna(row.get("_hour")):
+            item["_hour"] = row["_hour"]
+        if "_expiry" in work.columns and pd.notna(row.get("_expiry")):
+            item["_expiry"] = row["_expiry"]
+        rows.append(item)
+
+    return {
+        "ok": True,
+        "date": day,
+        "file": path.name,
+        "path": str(path),
+        "columns": columns,
+        "hours": hours,
+        "expiries": expiries,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "rows": rows,
+    }
+
+
 def hour_label(ts) -> str:
     stamp = pd.Timestamp(ts)
     return f"{stamp.hour:02d}:{stamp.minute:02d}"

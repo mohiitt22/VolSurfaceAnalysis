@@ -1,6 +1,12 @@
 /* Fly Analysis tab — hourly parquet folders, day A/B smile / fly / spread compare. */
 (function () {
-  const READY = "hold-v2";
+  const READY = "raw-viewer-v1";
+  const LIVE_PATH_KEY = "flyLiveFolderPath";
+  const HOLD_COLORS = ["#58a6ff", "#3dba7a", "#d29922", "#a371f7", "#f0883e", "#f85149", "#39c5cf", "#db61a2", "#7ee787", "#79c0ff", "#d2a8ff"];
+  const RAW_DEFAULT_COLS = [
+    "time", "expiry", "strike", "underlying", "atm", "dte",
+    "call_price", "put_price", "call_iv", "put_iv", "call_delta", "put_delta", "contract",
+  ];
   const state = {
     folder: "",
     folders: [],
@@ -34,6 +40,24 @@
     holdMeta: null,
     holdFocusStrike: "all", // "all" or numeric K/offset
     holdPath: null,
+    holdVisible: {}, // hold_day -> boolean (default all true)
+    holdCompareFrom: 0,
+    holdCompareTo: null, // null => last available
+    // Raw parquet viewer
+    rawVisible: false,
+    rawDate: null,
+    rawHour: "",
+    rawExpiry: "",
+    rawStrike: "",
+    rawQ: "",
+    rawPage: 0,
+    rawPageSize: 100,
+    rawCols: {}, // col -> bool
+    rawPayload: null,
+    rawLocalRows: null, // full rows when viewing upload / single file
+    rawFileName: "",
+    rawBusy: false,
+    rawError: "",
     busy: false,
     error: "",
     holdError: "",
@@ -129,28 +153,86 @@
   function shell() {
     return `
       <section class="sa-block">
-        <h2>Upload data folder</h2>
-        <p class="sa-note">Select the folder on your computer that contains hourly chain files named <code>YYYY-MM-DD.parquet</code> (columns: contract, time, expiry, strike, underlying, IVs, premiums, Greeks, atm, dte). Files are read in the browser — nothing is uploaded to a remote server. Only the dates you compare are parsed.</p>
+        <h2>Live data folder (local desk)</h2>
+        <p class="sa-note">On <b>http://127.0.0.1:8765</b>, paste the folder path that already updates daily (files named <code>YYYY-MM-DD.parquet</code>). Click <b>Use path</b> once, then <b>Refresh data</b> anytime to reload the latest files from disk — no daily re-upload. You do not need to send the path to anyone; keep it on your machine.</p>
         <div class="sa-controls">
-          <label>Choose folder from this computer
-            <input id="faUpload" type="file" webkitdirectory multiple />
+          <label>Detected folders
+            <select id="faFolder"></select>
+          </label>
+          <label>Live folder path
+            <input id="faPath" type="text" placeholder="C:\\path\\to\\SNP data  or  SNP data" style="min-width:420px" />
           </label>
         </div>
         <div class="sa-nav">
-          <button type="button" id="faLoadFolder">Load selected folder</button>
+          <button type="button" id="faUseFolder">Use path</button>
+          <button type="button" id="faRefreshData">Refresh data</button>
+          <button type="button" id="faRefreshFolders">Rescan detected folders</button>
         </div>
-        <details class="sa-note" style="margin-top:8px">
-          <summary style="cursor:pointer;color:#58a6ff">Optional: use local desk path (developer)</summary>
-          <div class="sa-controls" style="margin-top:8px">
-            <label>Detected folders <select id="faFolder"></select></label>
-            <label>Or folder path <input id="faPath" type="text" placeholder="SNP data" /></label>
+        <div id="faFolderNote" class="sa-summary"></div>
+        <details class="sa-note" style="margin-top:10px">
+          <summary style="cursor:pointer;color:#58a6ff">Backup: one-time browser folder upload</summary>
+          <p class="sa-note">Use this only if you are not on the local desk, or as a one-off. Uploaded files do not auto-update when the source folder changes.</p>
+          <div class="sa-controls">
+            <label>Choose folder from this computer
+              <input id="faUpload" type="file" webkitdirectory multiple />
+            </label>
           </div>
           <div class="sa-nav">
-            <button type="button" id="faUseFolder">Use local path</button>
-            <button type="button" id="faRefreshFolders">Refresh local folders</button>
+            <button type="button" id="faLoadFolder">Load selected folder</button>
           </div>
         </details>
-        <div id="faFolderNote" class="sa-summary"></div>
+      </section>
+      <section class="sa-block">
+        <h2>Raw parquet data</h2>
+        <p class="sa-note">Open any individual <code>YYYY-MM-DD.parquet</code> (or pick a loaded session date) to inspect the source rows behind the charts. Hidden by default.</p>
+        <div class="sa-nav">
+          <button type="button" id="faRawToggle">Show raw data</button>
+          <button type="button" id="faRawUseA" title="Use compare date A">Use date A</button>
+          <button type="button" id="faRawUseB" title="Use compare date B">Use date B</button>
+          <button type="button" id="faRawUseHold" title="Use hold entry date">Use hold date</button>
+        </div>
+        <div id="faRawPanel" style="display:none">
+          <div class="sa-controls">
+            <label>Session date
+              <select id="faRawDate"></select>
+            </label>
+            <label>Open any .parquet
+              <input id="faRawFile" type="file" accept=".parquet,application/octet-stream" />
+            </label>
+            <label>Hour filter
+              <select id="faRawHour"><option value="">All hours</option></select>
+            </label>
+            <label>Expiry filter
+              <select id="faRawExpiry"><option value="">All expiries</option></select>
+            </label>
+            <label>Strike
+              <input id="faRawStrike" type="number" step="1" placeholder="optional" />
+            </label>
+            <label>Search
+              <input id="faRawQ" type="text" placeholder="text in any column" style="min-width:180px" />
+            </label>
+            <label>Rows / page
+              <select id="faRawPageSize">
+                <option value="50">50</option>
+                <option value="100" selected>100</option>
+                <option value="200">200</option>
+                <option value="500">500</option>
+              </select>
+            </label>
+          </div>
+          <div class="sa-nav">
+            <button type="button" id="faRawLoad">Load / refresh</button>
+            <button type="button" id="faRawPrev">◀ Prev page</button>
+            <button type="button" id="faRawNext">Next page ▶</button>
+            <button type="button" id="faRawShowKeyCols">Key columns</button>
+            <button type="button" id="faRawShowAllCols">All columns</button>
+            <button type="button" id="faRawHide">Hide raw data</button>
+          </div>
+          <div id="faRawSummary" class="sa-summary"></div>
+          <div id="faRawCols" class="fa-raw-cols"></div>
+          <div id="faRawWarn" class="sa-warn"></div>
+          <div class="sa-scroll fa-raw-scroll"><table id="faRawTable"></table></div>
+        </div>
       </section>
       <section class="sa-block">
         <h2>Analysis mode</h2>
@@ -325,32 +407,54 @@
         <p id="fhWarn" class="sa-warn"></p>
       </section>
       <section class="sa-block">
+        <h2>Hold-day selection &amp; compare</h2>
+        <p class="sa-note">Default: <b>all hold days</b> drawn on the same overlay charts. Toggle days on/off. Pick any two hold days for pair compare (e.g. hold+1 vs hold+2, not only entry vs last).</p>
+        <div class="sa-nav" id="fhDayToggles"></div>
+        <div class="sa-nav">
+          <button type="button" id="fhShowAllDays">Show all days</button>
+          <button type="button" id="fhHideAllDays">Hide all days</button>
+          <button type="button" id="fhOnlyEntryLast">Only entry + last</button>
+        </div>
+        <div class="sa-controls">
+          <label>Compare from
+            <select id="fhCompareFrom"></select>
+          </label>
+          <label>Compare to
+            <select id="fhCompareTo"></select>
+          </label>
+        </div>
+        <div id="fhPairCards" class="sa-summary"></div>
+      </section>
+      <section class="sa-block">
         <h2>Hold path — spot &amp; DTE</h2>
         <div id="fhSpot" class="sa-summary"></div>
         <div id="fhSpotChart" class="sa-chart"></div>
         <div id="fhDteChart" class="sa-chart"></div>
         <div id="fhLevelChart" class="sa-chart"></div>
+        <div id="fhSpotBar" class="sa-chart"></div>
       </section>
       <section class="sa-block">
-        <h2>Hold path — smile (entry vs last hold day)</h2>
+        <h2>Hold path — smile overlay &amp; pair change</h2>
+        <p class="sa-note" id="fhSmileNote">Overlay shows every toggled-on hold day. Bars/line change use the Compare from → Compare to pair.</p>
         <div id="fhSmile" class="sa-chart"></div>
         <div id="fhSmileChg" class="sa-chart"></div>
         <div id="fhSmileBar" class="sa-chart"></div>
       </section>
       <section class="sa-block" id="fhAllBlock">
         <h2>Hold path — all-strike premium analysis</h2>
-        <p class="sa-note">Every available fly / spread on the locked expiry. Curves show entry vs last hold day; bars show premium change (last − entry) across all strikes.</p>
+        <p class="sa-note">Overlay: all toggled hold days on one graph. Pair bars: premium/IV change from Compare from → Compare to across every strike.</p>
         <div id="fhAllCards" class="sa-summary"></div>
         <div id="fhFlyCurve" class="sa-chart"></div>
         <div id="fhFlyBar" class="sa-chart"></div>
         <div id="fhIvFlyBar" class="sa-chart"></div>
         <div id="fhSpreadCurve" class="sa-chart"></div>
         <div id="fhSpreadBar" class="sa-chart"></div>
+        <div id="fhDodBar" class="sa-chart"></div>
         <div class="sa-scroll"><table id="fhAllTable"></table></div>
       </section>
       <section class="sa-block" id="fhOneBlock">
         <h2>Hold path — individual strike path</h2>
-        <p class="sa-note">Track one absolute strike (strike-wise) or one ATM offset (offset-wise) across the hold window.</p>
+        <p class="sa-note">Track one absolute strike (strike-wise) or one ATM offset (offset-wise). Path uses toggled hold days; pair bars use Compare from → Compare to.</p>
         <div id="fhFocusCards" class="sa-summary"></div>
         <div id="fhFlyPath" class="sa-chart"></div>
         <div id="fhFlyPathBar" class="sa-chart"></div>
@@ -389,6 +493,12 @@
       .sa-scroll th:first-child,.sa-scroll td:first-child{text-align:left}
       .fa-focus-row{background:rgba(88,166,255,0.08)}
       .fa-mode-btn.active{border-color:#58a6ff;color:#fff;background:#1f6feb33}
+      .fh-day-btn{min-width:92px}
+      .fh-day-btn.active{border-color:#58a6ff;color:#fff;background:#1f6feb33}
+      .fh-day-btn:not(.active){opacity:.45}
+      .fa-raw-cols{display:flex;flex-wrap:wrap;gap:6px 10px;margin:8px 0 10px;max-height:90px;overflow:auto}
+      .fa-raw-cols label{flex-direction:row;align-items:center;gap:4px;font-size:11px;color:#8b949e}
+      .fa-raw-scroll{max-height:520px}
       #viewFly{padding:0 24px 32px;max-width:1400px;margin:0 auto}
       #faPath{min-width:280px}
     `;
@@ -447,25 +557,39 @@
     return j >= 0 && j < state.dates.length ? state.dates[j] : null;
   }
 
+  function rememberedPath() {
+    try { return localStorage.getItem(LIVE_PATH_KEY) || ""; } catch (err) { return ""; }
+  }
+
+  function rememberPath(path) {
+    try {
+      if (path) localStorage.setItem(LIVE_PATH_KEY, path);
+    } catch (err) { /* ignore */ }
+  }
+
   function fillFolders() {
     const select = el("faFolder");
     if (select) {
-      select.innerHTML = `<option value="">Choose folder</option>` + state.folders.map((f) =>
+      select.innerHTML = `<option value="">Choose detected folder</option>` + state.folders.map((f) =>
         `<option value="${f.path}">${f.label} · ${f.first} → ${f.last}</option>`
       ).join("");
       if (state.source === "local" && state.folder) select.value = state.folder;
     }
-    if (el("faPath") && state.source === "local") el("faPath").value = state.folder || "";
+    if (el("faPath")) {
+      if (state.source === "local" && state.folder) el("faPath").value = state.folder;
+      else if (!el("faPath").value) el("faPath").value = rememberedPath();
+    }
     el("faFolderNote").innerHTML = state.dates.length
-      ? `<span><em>Source</em>${state.source === "upload" ? "Browser folder" : "Local desk"}</span>` +
+      ? `<span><em>Source</em>${state.source === "upload" ? "Browser upload" : "Live folder path"}</span>` +
         `<span><em>Active</em>${state.folder}</span>` +
         `<span><em>Days</em>${state.dates.length}</span>` +
-        `<span><em>Range</em>${state.dates[0]} → ${state.dates[state.dates.length - 1]}</span>`
+        `<span><em>Range</em>${state.dates[0]} → ${state.dates[state.dates.length - 1]}</span>` +
+        (state.source === "local" ? `<span><em>Tip</em>Click Refresh data after the folder updates</span>` : "")
       : `<span>${state.note}</span>`;
   }
 
   function fillDates() {
-    for (const id of ["faDateA", "faDateB", "fhDate"]) {
+    for (const id of ["faDateA", "faDateB", "fhDate", "faRawDate"]) {
       const node = el(id);
       if (!node) continue;
       node.innerHTML = state.dates.map((d) => `<option value="${d}">${d}</option>`).join("");
@@ -479,9 +603,13 @@
     if (!state.holdDate || !state.dates.includes(state.holdDate)) {
       state.holdDate = state.dates[Math.max(0, state.dates.length - 11)] || state.dates[0] || null;
     }
+    if (!state.rawDate || !state.dates.includes(state.rawDate)) {
+      state.rawDate = state.dateB || state.dateA || state.dates[state.dates.length - 1] || null;
+    }
     if (el("faDateA")) el("faDateA").value = state.dateA || "";
     if (el("faDateB")) el("faDateB").value = state.dateB || "";
     if (el("fhDate")) el("fhDate").value = state.holdDate || "";
+    if (el("faRawDate")) el("faRawDate").value = state.rawDate || "";
   }
 
   function setView(view) {
@@ -585,29 +713,48 @@
     }
   }
 
-  async function useFolder(path) {
+  async function useFolder(path, opts) {
+    const quiet = opts && opts.quiet;
     state.busy = true;
     state.error = "";
+    state.holdError = "";
     paintWarn();
     try {
       const payload = await api("/api/fly/set_folder?path=" + encodeURIComponent(path));
       state.source = "local";
       state.folder = path;
+      rememberPath(path);
       state.filesByDate = new Map();
       state.rowCache = new Map();
       state.dates = payload.dates || [];
+      state.compare = null;
+      state.holdPath = null;
       fillFolders();
       fillDates();
       await loadMeta();
       await loadHoldMeta();
       if (state.view === "hold") await runHoldPath();
       else await runCompare();
+      if (!quiet && el("faFolderNote")) {
+        // fillFolders already painted counts
+      }
     } catch (err) {
       state.error = String(err.message || err);
+      state.holdError = state.error;
     } finally {
       state.busy = false;
       paintWarn();
     }
+  }
+
+  async function refreshLiveData() {
+    const path = (el("faPath") && el("faPath").value.trim()) || state.folder || rememberedPath();
+    if (!path) {
+      state.error = "Paste a live folder path first, then click Use path.";
+      paintWarn();
+      return;
+    }
+    await useFolder(path);
   }
 
   async function loadUploadedFolder() {
@@ -862,7 +1009,9 @@
       if (state.holdPath.warnings && state.holdPath.warnings.length) {
         state.holdError = state.holdPath.warnings.slice(0, 3).join(" · ");
       }
+      initHoldDaySelection();
       fillHoldFocus();
+      fillHoldDayControls();
       paintHoldAll();
     } catch (err) {
       state.holdError = String(err.message || err);
@@ -873,12 +1022,101 @@
     }
   }
 
+  function initHoldDaySelection() {
+    const days = (state.holdPath && state.holdPath.days) || [];
+    const next = {};
+    days.forEach((d) => {
+      const key = String(d.hold_day);
+      next[key] = state.holdVisible[key] == null ? true : !!state.holdVisible[key];
+    });
+    state.holdVisible = next;
+    const idxs = days.map((d) => d.hold_day);
+    if (!idxs.includes(state.holdCompareFrom)) state.holdCompareFrom = idxs[0] || 0;
+    if (state.holdCompareTo == null || !idxs.includes(state.holdCompareTo)) {
+      state.holdCompareTo = idxs[idxs.length - 1] || 0;
+    }
+  }
+
+  function holdDayByIndex(idx) {
+    const days = (state.holdPath && state.holdPath.days) || [];
+    return days.find((d) => d.hold_day === Number(idx)) || null;
+  }
+
+  function visibleHoldDays() {
+    const days = (state.holdPath && state.holdPath.days) || [];
+    return days.filter((d) => state.holdVisible[String(d.hold_day)] !== false);
+  }
+
+  function pairHoldDays() {
+    const a = holdDayByIndex(state.holdCompareFrom);
+    const b = holdDayByIndex(state.holdCompareTo);
+    return { a, b };
+  }
+
+  function dayLabel(d) {
+    if (!d) return "—";
+    return `H+${d.hold_day} ${d.date}`;
+  }
+
+  function smileKey(r, align) {
+    return align === "strike" ? Number(r.strike) : Number(r.offset);
+  }
+
+  function matchSmile(dayA, dayB, align) {
+    const a = dayA && dayA.smile ? dayA.smile : [];
+    const mapB = new Map((dayB && dayB.smile ? dayB.smile : []).map((r) => [String(smileKey(r, align)), r]));
+    return a.map((r) => {
+      const b = mapB.get(String(smileKey(r, align)));
+      return b ? { x: smileKey(r, align), a: r, b } : null;
+    }).filter(Boolean);
+  }
+
+  function structureSeries(day, kind) {
+    return holdSideRows(day, kind === "fly" ? "flies" : "spreads");
+  }
+
+  function structureKey(row, kind) {
+    return Number(row[holdKeyField(kind)]);
+  }
+
+  function fillHoldDayControls() {
+    const path = state.holdPath;
+    const box = el("fhDayToggles");
+    if (!path || !box) return;
+    const days = path.days || [];
+    box.innerHTML = days.map((d, i) => {
+      const on = state.holdVisible[String(d.hold_day)] !== false;
+      const color = HOLD_COLORS[i % HOLD_COLORS.length];
+      return `<button type="button" class="fh-day-btn ${on ? "active" : ""}" data-hold-day="${d.hold_day}" style="border-color:${on ? color : "#30363d"}" title="${d.date} · ${d.dte} DTE">H+${d.hold_day}<br><small>${d.date.slice(5)}</small></button>`;
+    }).join("");
+    box.querySelectorAll(".fh-day-btn").forEach((btn) => {
+      btn.onclick = () => {
+        const key = String(btn.getAttribute("data-hold-day"));
+        state.holdVisible[key] = !(state.holdVisible[key] !== false);
+        fillHoldDayControls();
+        paintHoldAll();
+      };
+    });
+
+    const opts = days.map((d) => `<option value="${d.hold_day}">H+${d.hold_day} · ${d.date} · ${fmt(d.dte, 0)} DTE</option>`).join("");
+    if (el("fhCompareFrom")) {
+      el("fhCompareFrom").innerHTML = opts;
+      el("fhCompareFrom").value = String(state.holdCompareFrom);
+    }
+    if (el("fhCompareTo")) {
+      el("fhCompareTo").innerHTML = opts;
+      el("fhCompareTo").value = String(state.holdCompareTo);
+    }
+  }
+
   function paintHoldAll() {
     const path = state.holdPath;
     if (!path || !el("fhSummary")) return;
     const days = path.days || [];
-    const first = days[0];
-    const last = days[days.length - 1];
+    const visible = visibleHoldDays();
+    const pair = pairHoldDays();
+    const fromDay = pair.a;
+    const toDay = pair.b;
     const align = holdAlign();
     const xLabelHold = align === "strike" ? "Strike" : "ATM offset";
     const allMode = isAllStrikes();
@@ -891,19 +1129,32 @@
       ["Locked expiry", path.locked_expiry],
       ["Hour", path.hour],
       ["Hold days", `${path.hold_days_available} / ${path.hold_days_requested}`],
-      ["DTE path", `${fmt(path.dte_start, 0)} → ${fmt(path.dte_end, 0)}`],
+      ["Visible on charts", `${visible.length}/${days.length}`],
+      ["Pair", `${dayLabel(fromDay)} → ${dayLabel(toDay)}`],
       ["Strike scope", allMode ? "All strikes" : String(state.holdFocusStrike)],
-      ["Sessions", days.length],
     ].map(([k, v]) => `<span><em>${k}</em>${v}</span>`).join("");
 
+    const spotMove = fromDay && toDay ? toDay.spot - fromDay.spot : null;
+    const spotPct = fromDay && toDay && fromDay.spot ? 100 * (toDay.spot - fromDay.spot) / fromDay.spot : null;
     el("fhSpot").innerHTML = [
-      ["Spot entry", first ? fmt(first.spot, 2) : "—"],
-      ["Spot last", last ? fmt(last.spot, 2) : "—"],
-      ["Δ Spot", fmt(path.spot_move, 2)],
-      ["Δ Spot %", path.spot_move_pct == null ? "—" : fmt(path.spot_move_pct, 3) + "%"],
-      ["Level entry", first ? fmt(first.level, 3) : "—"],
-      ["Level last", last ? fmt(last.level, 3) : "—"],
+      ["From spot", fromDay ? fmt(fromDay.spot, 2) : "—"],
+      ["To spot", toDay ? fmt(toDay.spot, 2) : "—"],
+      ["Δ Spot (pair)", fmt(spotMove, 2)],
+      ["Δ Spot %", spotPct == null ? "—" : fmt(spotPct, 3) + "%"],
+      ["From DTE", fromDay ? fmt(fromDay.dte, 0) : "—"],
+      ["To DTE", toDay ? fmt(toDay.dte, 0) : "—"],
+      ["From level", fromDay ? fmt(fromDay.level, 3) : "—"],
+      ["To level", toDay ? fmt(toDay.level, 3) : "—"],
     ].map(([k, v]) => `<span><em>${k}</em>${v}</span>`).join("");
+
+    if (el("fhPairCards")) {
+      el("fhPairCards").innerHTML = [
+        ["Compare from", dayLabel(fromDay)],
+        ["Compare to", dayLabel(toDay)],
+        ["Δ calendar days", fromDay && toDay ? (toDay.hold_day - fromDay.hold_day) : "—"],
+        ["Visible overlays", visible.map((d) => "H+" + d.hold_day).join(", ") || "none"],
+      ].map(([k, v]) => `<span><em>${k}</em>${v}</span>`).join("");
+    }
 
     const xs = days.map((d) => d.hold_day);
     const xDates = days.map((d) => `${d.hold_day}: ${d.date}`);
@@ -920,106 +1171,162 @@
       line: { color: "#d29922" },
     }], "ATM IV (level) along hold path", "Hold day", "IV (vol pts)");
 
-    if (first && last) {
-      const smileA = first.smile || [];
-      const smileB = last.smile || [];
-      const xOfSmile = (r) => align === "strike" ? r.strike : r.offset;
-      plot("fhSmile", [
-        { x: smileA.map(xOfSmile), y: smileA.map((r) => r.iv), mode: "lines+markers", name: `Entry ${first.date}`, line: { color: "#58a6ff" } },
-        { x: smileB.map(xOfSmile), y: smileB.map((r) => r.iv), mode: "lines+markers", name: `Hold+${last.hold_day} ${last.date}`, line: { color: "#3dba7a" } },
-      ], "Smile: entry vs last hold day", xLabelHold, "IV");
-      const mapB = new Map(smileB.map((r) => [String(xOfSmile(r)), r]));
-      const matched = smileA.map((r) => {
-        const b = mapB.get(String(xOfSmile(r)));
-        return b ? { x: xOfSmile(r), a: r, b } : null;
-      }).filter(Boolean);
+    // Day-over-day spot change bars for full path
+    const dodSpot = [];
+    for (let i = 1; i < days.length; i += 1) {
+      dodSpot.push({
+        x: `H+${days[i - 1].hold_day}→${days[i].hold_day}`,
+        y: days[i].spot - days[i - 1].spot,
+        text: `${days[i - 1].date} → ${days[i].date}`,
+      });
+    }
+    barPlot("fhSpotBar", dodSpot.map((r) => r.x), dodSpot.map((r) => r.y),
+      "Day-over-day spot change", "Hold step", "Δ Spot", dodSpot.map((r) => r.text));
+
+    // Smile overlay for all visible days
+    const smileTraces = visible.map((d, i) => {
+      const smile = d.smile || [];
+      return {
+        x: smile.map((r) => smileKey(r, align)),
+        y: smile.map((r) => r.iv),
+        mode: "lines+markers",
+        name: dayLabel(d),
+        line: { color: HOLD_COLORS[days.indexOf(d) % HOLD_COLORS.length] },
+      };
+    });
+    plot("fhSmile", smileTraces, "Smile overlay (toggled hold days)", xLabelHold, "IV");
+
+    if (fromDay && toDay) {
+      const matched = matchSmile(fromDay, toDay, align);
       const smileDx = matched.map((r) => r.b.iv - r.a.iv);
+      if (el("fhSmileNote")) {
+        el("fhSmileNote").textContent =
+          `Overlay = toggled days. Pair change = ${dayLabel(fromDay)} → ${dayLabel(toDay)}.`;
+      }
       plot("fhSmileChg", [{
         x: matched.map((r) => r.x),
         y: smileDx,
         mode: "lines+markers",
-        name: "Last − entry",
+        name: `${dayLabel(toDay)} − ${dayLabel(fromDay)}`,
         line: { color: "#d29922" },
-      }], "Smile change over hold (line)", xLabelHold, "Δ IV");
+      }], "Smile change (selected pair)", xLabelHold, "Δ IV");
       barPlot("fhSmileBar", matched.map((r) => r.x), smileDx,
-        "Smile IV change bar (last − entry)", xLabelHold, "Δ IV");
+        "Smile IV change bar (selected pair)", xLabelHold, "Δ IV");
     }
 
-    if (allMode && first && last) {
-      const flies = matchHoldStructures(first, last, "fly");
-      const spreads = matchHoldStructures(first, last, "spread");
-      const flyDx = flies.map((r) => r.b.prem - r.a.prem);
-      const ivDx = flies.map((r) => r.b.iv_fly - r.a.iv_fly);
-      const sprDx = spreads.map((r) => r.b.prem - r.a.prem);
-      el("fhAllCards").innerHTML = [
-        ["Fly nodes", flies.length],
-        ["Spread nodes", spreads.length],
-        ["Mean Δ fly prem", flies.length ? fmt(flyDx.reduce((s, v) => s + v, 0) / flies.length, 3) : "—"],
-        ["Mean Δ IV fly", flies.length ? fmt(ivDx.reduce((s, v) => s + v, 0) / ivDx.length, 3) : "—"],
-        ["Mean Δ spread prem", spreads.length ? fmt(sprDx.reduce((s, v) => s + v, 0) / spreads.length, 3) : "—"],
-      ].map(([k, v]) => `<span><em>${k}</em>${v}</span>`).join("");
+    if (allMode) {
+      // Overlay fly/spread premiums for all visible days
+      const flyOverlay = visible.map((d) => {
+        const rows = structureSeries(d, "fly").slice().sort((a, b) => structureKey(a, "fly") - structureKey(b, "fly"));
+        return {
+          x: rows.map((r) => structureKey(r, "fly")),
+          y: rows.map((r) => r.prem),
+          mode: "lines+markers",
+          name: dayLabel(d),
+          line: { color: HOLD_COLORS[days.indexOf(d) % HOLD_COLORS.length] },
+        };
+      });
+      plot("fhFlyCurve", flyOverlay, "Fly premium overlay (all toggled days)", xLabelHold, "Premium");
 
-      plot("fhFlyCurve", [
-        { x: flies.map((r) => r.key), y: flies.map((r) => r.a.prem), mode: "lines+markers", name: "Entry fly prem", line: { color: "#58a6ff" } },
-        { x: flies.map((r) => r.key), y: flies.map((r) => r.b.prem), mode: "lines+markers", name: "Last fly prem", line: { color: "#3dba7a" } },
-      ], "Fly premium: all strikes (entry vs last)", xLabelHold, "Premium");
-      barPlot("fhFlyBar", flies.map((r) => r.key), flyDx,
-        "Fly premium change bar (last − entry)", xLabelHold, "Δ Premium");
-      barPlot("fhIvFlyBar", flies.map((r) => r.key), ivDx,
-        "IV fly change bar (last − entry)", xLabelHold, "Δ IV fly");
+      const sprOverlay = visible.map((d) => {
+        const rows = structureSeries(d, "spread").slice().sort((a, b) => structureKey(a, "spread") - structureKey(b, "spread"));
+        return {
+          x: rows.map((r) => structureKey(r, "spread")),
+          y: rows.map((r) => r.prem),
+          mode: "lines+markers",
+          name: dayLabel(d),
+          line: { color: HOLD_COLORS[days.indexOf(d) % HOLD_COLORS.length] },
+        };
+      });
+      plot("fhSpreadCurve", sprOverlay, "Spread premium overlay (all toggled days)", xLabelHold, "Premium");
 
-      plot("fhSpreadCurve", [
-        { x: spreads.map((r) => r.key), y: spreads.map((r) => r.a.prem), mode: "lines+markers", name: "Entry spread prem", line: { color: "#58a6ff" } },
-        { x: spreads.map((r) => r.key), y: spreads.map((r) => r.b.prem), mode: "lines+markers", name: "Last spread prem", line: { color: "#3dba7a" } },
-      ], "Spread premium: all strikes (entry vs last)", xLabelHold, "Premium");
-      barPlot("fhSpreadBar", spreads.map((r) => r.key), sprDx,
-        "Spread premium change bar (last − entry)", xLabelHold, "Δ Premium");
+      if (fromDay && toDay) {
+        const flies = matchHoldStructures(fromDay, toDay, "fly");
+        const spreads = matchHoldStructures(fromDay, toDay, "spread");
+        const flyDx = flies.map((r) => r.b.prem - r.a.prem);
+        const ivDx = flies.map((r) => r.b.iv_fly - r.a.iv_fly);
+        const sprDx = spreads.map((r) => r.b.prem - r.a.prem);
+        el("fhAllCards").innerHTML = [
+          ["Pair", `${dayLabel(fromDay)} → ${dayLabel(toDay)}`],
+          ["Fly nodes", flies.length],
+          ["Spread nodes", spreads.length],
+          ["Mean Δ fly prem", flies.length ? fmt(flyDx.reduce((s, v) => s + v, 0) / flies.length, 3) : "—"],
+          ["Mean Δ IV fly", flies.length ? fmt(ivDx.reduce((s, v) => s + v, 0) / ivDx.length, 3) : "—"],
+          ["Mean Δ spread prem", spreads.length ? fmt(sprDx.reduce((s, v) => s + v, 0) / spreads.length, 3) : "—"],
+        ].map(([k, v]) => `<span><em>${k}</em>${v}</span>`).join("");
 
-      el("fhAllTable").innerHTML = `
-        <thead><tr>
-          <th>${xLabelHold}</th>
-          <th>Fly prem entry</th><th>Fly prem last</th><th>Δ Fly prem</th>
-          <th>IV fly entry</th><th>IV fly last</th><th>Δ IV fly</th>
-          <th>Spread prem entry</th><th>Spread prem last</th><th>Δ Spread prem</th>
-          <th>Δ IV gap</th>
-        </tr></thead>
-        <tbody>${flies.map((fly) => {
-          const spr = spreads.find((s) => s.key === fly.key);
-          return `<tr>
-            <td>${fmt(fly.key, 0)}</td>
-            <td>${fmt(fly.a.prem, 3)}</td>
-            <td>${fmt(fly.b.prem, 3)}</td>
-            <td>${fmt(fly.b.prem - fly.a.prem, 3)}</td>
-            <td>${fmt(fly.a.iv_fly, 3)}</td>
-            <td>${fmt(fly.b.iv_fly, 3)}</td>
-            <td>${fmt(fly.b.iv_fly - fly.a.iv_fly, 3)}</td>
-            <td>${spr ? fmt(spr.a.prem, 3) : "—"}</td>
-            <td>${spr ? fmt(spr.b.prem, 3) : "—"}</td>
-            <td>${spr ? fmt(spr.b.prem - spr.a.prem, 3) : "—"}</td>
-            <td>${spr ? fmt(spr.b.iv_gap - spr.a.iv_gap, 3) : "—"}</td>
-          </tr>`;
-        }).join("")}</tbody>`;
+        barPlot("fhFlyBar", flies.map((r) => r.key), flyDx,
+          `Fly premium change bar (${dayLabel(toDay)} − ${dayLabel(fromDay)})`, xLabelHold, "Δ Premium");
+        barPlot("fhIvFlyBar", flies.map((r) => r.key), ivDx,
+          `IV fly change bar (${dayLabel(toDay)} − ${dayLabel(fromDay)})`, xLabelHold, "Δ IV fly");
+        barPlot("fhSpreadBar", spreads.map((r) => r.key), sprDx,
+          `Spread premium change bar (${dayLabel(toDay)} − ${dayLabel(fromDay)})`, xLabelHold, "Δ Premium");
+
+        // Mean day-over-day fly premium change across consecutive visible days
+        const dod = [];
+        for (let i = 1; i < visible.length; i += 1) {
+          const matched = matchHoldStructures(visible[i - 1], visible[i], "fly");
+          const mean = matched.length
+            ? matched.reduce((s, r) => s + (r.b.prem - r.a.prem), 0) / matched.length
+            : null;
+          dod.push({
+            x: `H+${visible[i - 1].hold_day}→${visible[i].hold_day}`,
+            y: mean,
+            text: `${visible[i - 1].date} → ${visible[i].date}`,
+          });
+        }
+        barPlot("fhDodBar", dod.map((r) => r.x), dod.map((r) => r.y),
+          "Mean fly premium day-over-day (visible days)", "Hold step", "Mean Δ Premium",
+          dod.map((r) => r.text));
+
+        el("fhAllTable").innerHTML = `
+          <thead><tr>
+            <th>${xLabelHold}</th>
+            <th>Fly ${dayLabel(fromDay)}</th><th>Fly ${dayLabel(toDay)}</th><th>Δ Fly</th>
+            <th>IV fly from</th><th>IV fly to</th><th>Δ IV fly</th>
+            <th>Spr from</th><th>Spr to</th><th>Δ Spr</th>
+            <th>Δ IV gap</th>
+          </tr></thead>
+          <tbody>${flies.map((fly) => {
+            const spr = spreads.find((s) => s.key === fly.key);
+            return `<tr>
+              <td>${fmt(fly.key, 0)}</td>
+              <td>${fmt(fly.a.prem, 3)}</td>
+              <td>${fmt(fly.b.prem, 3)}</td>
+              <td>${fmt(fly.b.prem - fly.a.prem, 3)}</td>
+              <td>${fmt(fly.a.iv_fly, 3)}</td>
+              <td>${fmt(fly.b.iv_fly, 3)}</td>
+              <td>${fmt(fly.b.iv_fly - fly.a.iv_fly, 3)}</td>
+              <td>${spr ? fmt(spr.a.prem, 3) : "—"}</td>
+              <td>${spr ? fmt(spr.b.prem, 3) : "—"}</td>
+              <td>${spr ? fmt(spr.b.prem - spr.a.prem, 3) : "—"}</td>
+              <td>${spr ? fmt(spr.b.iv_gap - spr.a.iv_gap, 3) : "—"}</td>
+            </tr>`;
+          }).join("")}</tbody>`;
+      }
     }
 
     if (!allMode) {
       const focus = Number(state.holdFocusStrike);
-      const flySeries = days.map((d) => ({ day: d, row: findHoldStructure(d, "fly", focus) }));
-      const sprSeries = days.map((d) => ({ day: d, row: findHoldStructure(d, "spread", focus) }));
+      const pathDays = visible.length ? visible : days;
+      const flySeries = pathDays.map((d) => ({ day: d, row: findHoldStructure(d, "fly", focus) }));
+      const sprSeries = pathDays.map((d) => ({ day: d, row: findHoldStructure(d, "spread", focus) }));
       const flyOk = flySeries.filter((x) => x.row);
       const sprOk = sprSeries.filter((x) => x.row);
-      const firstFly = flyOk[0] && flyOk[0].row;
-      const lastFly = flyOk[flyOk.length - 1] && flyOk[flyOk.length - 1].row;
-      const firstSpr = sprOk[0] && sprOk[0].row;
-      const lastSpr = sprOk[sprOk.length - 1] && sprOk[sprOk.length - 1].row;
+      const fromFly = fromDay ? findHoldStructure(fromDay, "fly", focus) : null;
+      const toFly = toDay ? findHoldStructure(toDay, "fly", focus) : null;
+      const fromSpr = fromDay ? findHoldStructure(fromDay, "spread", focus) : null;
+      const toSpr = toDay ? findHoldStructure(toDay, "spread", focus) : null;
 
       el("fhFocusCards").innerHTML = [
         ["Focus", focus],
         ["Align", holdAlign()],
-        ["Fly prem entry", firstFly ? fmt(firstFly.prem, 3) : "—"],
-        ["Fly prem last", lastFly ? fmt(lastFly.prem, 3) : "—"],
-        ["Δ Fly prem", firstFly && lastFly ? fmt(lastFly.prem - firstFly.prem, 3) : "—"],
-        ["Δ IV fly", firstFly && lastFly ? fmt(lastFly.iv_fly - firstFly.iv_fly, 3) : "—"],
-        ["Δ Spread prem", firstSpr && lastSpr ? fmt(lastSpr.prem - firstSpr.prem, 3) : "—"],
+        ["Pair", `${dayLabel(fromDay)} → ${dayLabel(toDay)}`],
+        ["Fly from", fromFly ? fmt(fromFly.prem, 3) : "—"],
+        ["Fly to", toFly ? fmt(toFly.prem, 3) : "—"],
+        ["Δ Fly (pair)", fromFly && toFly ? fmt(toFly.prem - fromFly.prem, 3) : "—"],
+        ["Δ IV fly (pair)", fromFly && toFly ? fmt(toFly.iv_fly - fromFly.iv_fly, 3) : "—"],
+        ["Δ Spread (pair)", fromSpr && toSpr ? fmt(toSpr.prem - fromSpr.prem, 3) : "—"],
       ].map(([k, v]) => `<span><em>${k}</em>${v}</span>`).join("");
 
       plot("fhFlyPath", [{
@@ -1029,12 +1336,27 @@
         mode: "lines+markers",
         name: "Fly premium",
         line: { color: "#58a6ff" },
-      }], "Focused fly premium along hold", "Hold day", "Premium");
+      }], "Focused fly premium (visible hold days)", "Hold day", "Premium");
 
-      const flyVsEntry = flyOk.map((x) => x.row.prem - (firstFly ? firstFly.prem : x.row.prem));
-      barPlot("fhFlyPathBar", flyOk.map((x) => x.day.hold_day), flyVsEntry,
-        "Focused fly premium change vs entry (bar)", "Hold day", "Δ Premium",
-        flyOk.map((x) => x.day.date));
+      // Pair bar + consecutive DoD bars for focused strike
+      const focusDod = [];
+      for (let i = 1; i < flyOk.length; i += 1) {
+        focusDod.push({
+          x: `H+${flyOk[i - 1].day.hold_day}→${flyOk[i].day.hold_day}`,
+          y: flyOk[i].row.prem - flyOk[i - 1].row.prem,
+          text: `${flyOk[i - 1].day.date} → ${flyOk[i].day.date}`,
+        });
+      }
+      if (fromFly && toFly) {
+        barPlot("fhFlyPathBar",
+          [`${dayLabel(fromDay)}→${dayLabel(toDay)}`].concat(focusDod.map((r) => r.x)),
+          [toFly.prem - fromFly.prem].concat(focusDod.map((r) => r.y)),
+          "Focused fly: pair change + day-over-day bars", "Step", "Δ Premium",
+          ["selected pair"].concat(focusDod.map((r) => r.text)));
+      } else {
+        barPlot("fhFlyPathBar", focusDod.map((r) => r.x), focusDod.map((r) => r.y),
+          "Focused fly day-over-day bars", "Hold step", "Δ Premium", focusDod.map((r) => r.text));
+      }
 
       plot("fhIvFlyPath", [{
         x: flyOk.map((x) => x.day.hold_day),
@@ -1043,7 +1365,7 @@
         mode: "lines+markers",
         name: "IV fly",
         line: { color: "#a371f7" },
-      }], "Focused IV fly along hold", "Hold day", "IV fly");
+      }], "Focused IV fly (visible hold days)", "Hold day", "IV fly");
 
       plot("fhSpreadPath", [{
         x: sprOk.map((x) => x.day.hold_day),
@@ -1052,33 +1374,50 @@
         mode: "lines+markers",
         name: "Spread premium",
         line: { color: "#3dba7a" },
-      }], "Focused spread premium along hold", "Hold day", "Premium");
+      }], "Focused spread premium (visible hold days)", "Hold day", "Premium");
 
-      const sprVsEntry = sprOk.map((x) => x.row.prem - (firstSpr ? firstSpr.prem : x.row.prem));
-      barPlot("fhSpreadPathBar", sprOk.map((x) => x.day.hold_day), sprVsEntry,
-        "Focused spread premium change vs entry (bar)", "Hold day", "Δ Premium",
-        sprOk.map((x) => x.day.date));
+      const sprDod = [];
+      for (let i = 1; i < sprOk.length; i += 1) {
+        sprDod.push({
+          x: `H+${sprOk[i - 1].day.hold_day}→${sprOk[i].day.hold_day}`,
+          y: sprOk[i].row.prem - sprOk[i - 1].row.prem,
+          text: `${sprOk[i - 1].day.date} → ${sprOk[i].day.date}`,
+        });
+      }
+      if (fromSpr && toSpr) {
+        barPlot("fhSpreadPathBar",
+          [`${dayLabel(fromDay)}→${dayLabel(toDay)}`].concat(sprDod.map((r) => r.x)),
+          [toSpr.prem - fromSpr.prem].concat(sprDod.map((r) => r.y)),
+          "Focused spread: pair change + day-over-day bars", "Step", "Δ Premium",
+          ["selected pair"].concat(sprDod.map((r) => r.text)));
+      } else {
+        barPlot("fhSpreadPathBar", sprDod.map((r) => r.x), sprDod.map((r) => r.y),
+          "Focused spread day-over-day bars", "Hold step", "Δ Premium", sprDod.map((r) => r.text));
+      }
 
       el("fhFocusTable").innerHTML = `
         <thead><tr>
           <th>Hold day</th><th>Date</th><th>DTE</th><th>Spot</th>
-          <th>Fly prem</th><th>Δ fly vs entry</th><th>IV fly</th>
-          <th>Spread prem</th><th>Δ spr vs entry</th><th>IV gap</th>
+          <th>Fly prem</th><th>Δ vs from</th><th>Δ vs prev</th><th>IV fly</th>
+          <th>Spread prem</th><th>Δ spr vs from</th><th>IV gap</th>
           <th>Centre/Near</th><th>Offset</th>
         </tr></thead>
-        <tbody>${days.map((d) => {
+        <tbody>${days.map((d, i) => {
           const fly = findHoldStructure(d, "fly", focus);
           const spr = findHoldStructure(d, "spread", focus);
-          return `<tr>
+          const prev = i > 0 ? findHoldStructure(days[i - 1], "fly", focus) : null;
+          const on = state.holdVisible[String(d.hold_day)] !== false;
+          return `<tr style="${on ? "" : "opacity:0.45"}">
             <td>${d.hold_day}</td>
             <td>${d.date}</td>
             <td>${fmt(d.dte, 0)}</td>
             <td>${fmt(d.spot, 2)}</td>
             <td>${fly ? fmt(fly.prem, 3) : "—"}</td>
-            <td>${fly && firstFly ? fmt(fly.prem - firstFly.prem, 3) : "—"}</td>
+            <td>${fly && fromFly ? fmt(fly.prem - fromFly.prem, 3) : "—"}</td>
+            <td>${fly && prev ? fmt(fly.prem - prev.prem, 3) : "—"}</td>
             <td>${fly ? fmt(fly.iv_fly, 3) : "—"}</td>
             <td>${spr ? fmt(spr.prem, 3) : "—"}</td>
-            <td>${spr && firstSpr ? fmt(spr.prem - firstSpr.prem, 3) : "—"}</td>
+            <td>${spr && fromSpr ? fmt(spr.prem - fromSpr.prem, 3) : "—"}</td>
             <td>${spr ? fmt(spr.iv_gap, 3) : "—"}</td>
             <td>${fly ? fmt(fly.centre, 0) : (spr ? fmt(spr.near, 0) : "—")}</td>
             <td>${fly ? fmt(fly.offset, 0) : (spr ? fmt(spr.offset, 0) : "—")}</td>
@@ -1088,12 +1427,15 @@
 
     el("fhDaysTable").innerHTML = `
       <thead><tr>
-        <th>Hold day</th><th>Date</th><th>Hour</th><th>Expiry</th><th>DTE</th>
+        <th>On</th><th>Hold day</th><th>Date</th><th>Hour</th><th>Expiry</th><th>DTE</th>
         <th>Spot</th><th>ATM</th><th>Level</th><th>Skew</th><th>Curvature</th>
         <th>Call flies</th><th>Put flies</th>
       </tr></thead>
-      <tbody>${days.map((d) => `
-        <tr>
+      <tbody>${days.map((d) => {
+        const on = state.holdVisible[String(d.hold_day)] !== false;
+        return `
+        <tr style="${on ? "" : "opacity:0.45"}">
+          <td>${on ? "✓" : "–"}</td>
           <td>${d.hold_day}</td>
           <td>${d.date}</td>
           <td>${d.hour || ""}</td>
@@ -1106,7 +1448,8 @@
           <td>${fmt(d.curvature, 3)}</td>
           <td>${(d.call_flies || []).length}</td>
           <td>${(d.put_flies || []).length}</td>
-        </tr>`).join("")}</tbody>`;
+        </tr>`;
+      }).join("")}</tbody>`;
   }
 
   function paintModeNotes() {
@@ -1440,11 +1783,419 @@
     paintSpreads();
   }
 
+  function setRawVisible(on) {
+    state.rawVisible = !!on;
+    if (el("faRawPanel")) el("faRawPanel").style.display = state.rawVisible ? "" : "none";
+    if (el("faRawToggle")) el("faRawToggle").textContent = state.rawVisible ? "Hide raw data" : "Show raw data";
+  }
+
+  function rawCell(value) {
+    if (value === null || value === undefined) return "—";
+    if (typeof value === "number") {
+      if (!Number.isFinite(value)) return "—";
+      return Number.isInteger(value) ? String(value) : fmt(value, 6);
+    }
+    if (value instanceof Date) {
+      const y = value.getUTCFullYear();
+      const m = String(value.getUTCMonth() + 1).padStart(2, "0");
+      const d = String(value.getUTCDate()).padStart(2, "0");
+      const hh = String(value.getUTCHours()).padStart(2, "0");
+      const mm = String(value.getUTCMinutes()).padStart(2, "0");
+      const ss = String(value.getUTCSeconds()).padStart(2, "0");
+      return `${y}-${m}-${d} ${hh}:${mm}:${ss}`;
+    }
+    return String(value);
+  }
+
+  function rawHourOf(row) {
+    if (row._hour) return row._hour;
+    if (window.FlyClient && typeof window.FlyClient.listHours === "function" && row.time != null) {
+      // hourLabel is not exported; derive from time string / Date
+    }
+    const t = row.time;
+    if (typeof t === "string") {
+      const m = t.trim().match(/\b(\d{2}):(\d{2})/);
+      if (m) return `${m[1]}:${m[2]}`;
+    }
+    if (t instanceof Date && !Number.isNaN(t.getTime())) {
+      return `${String(t.getUTCHours()).padStart(2, "0")}:${String(t.getUTCMinutes()).padStart(2, "0")}`;
+    }
+    if (row._time instanceof Date && !Number.isNaN(row._time.getTime())) {
+      return `${String(row._time.getUTCHours()).padStart(2, "0")}:${String(row._time.getUTCMinutes()).padStart(2, "0")}`;
+    }
+    return "";
+  }
+
+  function rawExpiryOf(row) {
+    if (row._expiry) return String(row._expiry).slice(0, 10);
+    const e = row.expiry;
+    if (typeof e === "string") {
+      const m = e.trim().match(/^(\d{4}-\d{2}-\d{2})/);
+      if (m) return m[1];
+    }
+    if (e instanceof Date && !Number.isNaN(e.getTime())) {
+      return `${e.getUTCFullYear()}-${String(e.getUTCMonth() + 1).padStart(2, "0")}-${String(e.getUTCDate()).padStart(2, "0")}`;
+    }
+    if (row._expiry instanceof Date && !Number.isNaN(row._expiry.getTime())) {
+      const d = row._expiry;
+      return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}`;
+    }
+    return "";
+  }
+
+  function initRawCols(columns) {
+    const cols = columns || [];
+    const next = {};
+    cols.forEach((c) => {
+      if (state.rawCols[c] != null) next[c] = state.rawCols[c];
+      else next[c] = RAW_DEFAULT_COLS.includes(c);
+    });
+    // If nothing selected (unknown schema), show first 12.
+    if (!Object.values(next).some(Boolean) && cols.length) {
+      cols.slice(0, 12).forEach((c) => { next[c] = true; });
+    }
+    state.rawCols = next;
+  }
+
+  function fillRawFilters(hours, expiries) {
+    const hourNode = el("faRawHour");
+    const expNode = el("faRawExpiry");
+    if (hourNode) {
+      const hs = hours || [];
+      hourNode.innerHTML = `<option value="">All hours</option>` + hs.map((h) =>
+        `<option value="${h}">${h}</option>`
+      ).join("");
+      hourNode.value = state.rawHour || "";
+    }
+    if (expNode) {
+      const es = expiries || [];
+      expNode.innerHTML = `<option value="">All expiries</option>` + es.map((e) =>
+        `<option value="${e}">${e}</option>`
+      ).join("");
+      expNode.value = state.rawExpiry || "";
+    }
+  }
+
+  function paintRawCols() {
+    const node = el("faRawCols");
+    if (!node) return;
+    const cols = (state.rawPayload && state.rawPayload.columns) || Object.keys(state.rawCols);
+    node.innerHTML = cols.map((c) => {
+      const on = !!state.rawCols[c];
+      return `<label><input type="checkbox" data-raw-col="${c}" ${on ? "checked" : ""}/> ${c}</label>`;
+    }).join("");
+    node.querySelectorAll("input[data-raw-col]").forEach((input) => {
+      input.onchange = () => {
+        state.rawCols[input.getAttribute("data-raw-col")] = input.checked;
+        paintRawTable();
+      };
+    });
+  }
+
+  function paintRawTable() {
+    const table = el("faRawTable");
+    if (!table) return;
+    const payload = state.rawPayload;
+    if (!payload || !payload.rows) {
+      table.innerHTML = "";
+      return;
+    }
+    const cols = (payload.columns || []).filter((c) => state.rawCols[c]);
+    const visible = cols.length ? cols : (payload.columns || []).slice(0, 12);
+    table.innerHTML = `
+      <thead><tr>${visible.map((c) => `<th>${c}</th>`).join("")}</tr></thead>
+      <tbody>${(payload.rows || []).map((row) => `
+        <tr>${visible.map((c) => `<td>${rawCell(row[c])}</td>`).join("")}</tr>
+      `).join("")}</tbody>`;
+  }
+
+  function paintRawSummary() {
+    const node = el("faRawSummary");
+    if (!node) return;
+    const p = state.rawPayload;
+    if (!p) {
+      node.innerHTML = `<span>Pick a session date or open a .parquet file, then Load / refresh.</span>`;
+      return;
+    }
+    const from = (p.offset || 0) + 1;
+    const to = Math.min((p.offset || 0) + (p.rows || []).length, p.total || 0);
+    node.innerHTML =
+      `<span><em>File</em>${p.file || state.rawFileName || "—"}</span>` +
+      `<span><em>Date</em>${p.date || state.rawDate || "—"}</span>` +
+      `<span><em>Rows</em>${from}–${to} of ${p.total || 0}</span>` +
+      `<span><em>Columns</em>${(p.columns || []).length}</span>` +
+      `<span><em>Page</em>${state.rawPage + 1}</span>`;
+  }
+
+  function paintRawWarn() {
+    if (el("faRawWarn")) el("faRawWarn").textContent = state.rawError || (state.rawBusy ? "Loading raw rows…" : "");
+  }
+
+  function paintRawAll() {
+    paintRawSummary();
+    paintRawCols();
+    paintRawTable();
+    paintRawWarn();
+    if (el("faRawPrev")) el("faRawPrev").disabled = state.rawPage <= 0 || state.rawBusy;
+    if (el("faRawNext")) {
+      const p = state.rawPayload;
+      const end = p ? (p.offset || 0) + (p.rows || []).length >= (p.total || 0) : true;
+      el("faRawNext").disabled = end || state.rawBusy;
+    }
+  }
+
+  function previewFromLocalRows(rows, fileName, dateLabel) {
+    const all = rows || [];
+    const columns = all.length ? Object.keys(all[0]).filter((k) => !k.startsWith("_")) : [];
+    const hours = [...new Set(all.map(rawHourOf).filter(Boolean))].sort();
+    const expiries = [...new Set(all.map(rawExpiryOf).filter(Boolean))].sort();
+    let filtered = all;
+    if (state.rawHour) filtered = filtered.filter((r) => rawHourOf(r) === state.rawHour);
+    if (state.rawExpiry) filtered = filtered.filter((r) => rawExpiryOf(r) === state.rawExpiry);
+    if (state.rawStrike !== "" && state.rawStrike != null) {
+      const k = Number(state.rawStrike);
+      if (Number.isFinite(k)) filtered = filtered.filter((r) => Number(r.strike) === k);
+    }
+    if (state.rawQ) {
+      const needle = String(state.rawQ).trim().toLowerCase();
+      if (needle) {
+        filtered = filtered.filter((r) => columns.some((c) => String(rawCell(r[c])).toLowerCase().includes(needle)));
+      }
+    }
+    const total = filtered.length;
+    const limit = state.rawPageSize || 100;
+    const offset = Math.max(0, state.rawPage) * limit;
+    const pageRows = filtered.slice(offset, offset + limit).map((r) => {
+      const out = {};
+      columns.forEach((c) => { out[c] = r[c]; });
+      return out;
+    });
+    initRawCols(columns);
+    fillRawFilters(hours, expiries);
+    state.rawPayload = {
+      date: dateLabel || state.rawDate,
+      file: fileName || state.rawFileName,
+      columns,
+      hours,
+      expiries,
+      total,
+      offset,
+      limit,
+      rows: pageRows,
+    };
+  }
+
+  async function loadRawFromFolderDate() {
+    const day = state.rawDate;
+    if (!day) throw new Error("Pick a session date first.");
+    state.rawLocalRows = null;
+    state.rawFileName = day + ".parquet";
+    if (state.source === "upload") {
+      const rows = await rowsFor(day);
+      previewFromLocalRows(rows, day + ".parquet", day);
+      return;
+    }
+    const params = new URLSearchParams({
+      date: day,
+      offset: String(Math.max(0, state.rawPage) * state.rawPageSize),
+      limit: String(state.rawPageSize || 100),
+    });
+    if (state.rawHour) params.set("hour", state.rawHour);
+    if (state.rawExpiry) params.set("expiry", state.rawExpiry);
+    if (state.rawQ) params.set("q", state.rawQ);
+    if (state.rawStrike !== "" && state.rawStrike != null) params.set("strike", String(state.rawStrike));
+    const payload = await api("/api/fly/raw?" + params.toString());
+    initRawCols(payload.columns || []);
+    fillRawFilters(payload.hours || [], payload.expiries || []);
+    state.rawPayload = payload;
+    state.rawFileName = payload.file || state.rawFileName;
+  }
+
+  async function loadRawFromFile(file) {
+    if (!file) throw new Error("No parquet file selected.");
+    if (!window.FlyClient) throw new Error("fly-client.js failed to load.");
+    const rows = await window.FlyClient.readParquet(file);
+    state.rawLocalRows = rows;
+    state.rawFileName = file.name || "file.parquet";
+    const stem = (file.name || "").replace(/\.parquet$/i, "").split(/[/\\]/).pop();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(stem)) state.rawDate = stem;
+    state.rawPage = 0;
+    previewFromLocalRows(rows, state.rawFileName, state.rawDate);
+  }
+
+  async function runRawLoad() {
+    state.rawBusy = true;
+    state.rawError = "";
+    paintRawWarn();
+    try {
+      if (state.rawLocalRows) {
+        previewFromLocalRows(state.rawLocalRows, state.rawFileName, state.rawDate);
+      } else {
+        await loadRawFromFolderDate();
+      }
+      paintRawAll();
+    } catch (err) {
+      state.rawError = String(err.message || err);
+      paintRawWarn();
+    } finally {
+      state.rawBusy = false;
+      paintRawWarn();
+      if (el("faRawPrev") || el("faRawNext")) paintRawAll();
+    }
+  }
+
   function bind() {
     el("faLoadFolder").onclick = () => loadUploadedFolder();
     el("faUpload").addEventListener("change", () => {
       if (el("faUpload").files && el("faUpload").files.length) loadUploadedFolder();
     });
+    if (el("faRawToggle")) {
+      el("faRawToggle").onclick = () => {
+        setRawVisible(!state.rawVisible);
+        if (state.rawVisible && !state.rawPayload && (state.rawDate || state.dates.length)) {
+          runRawLoad();
+        }
+      };
+    }
+    if (el("faRawHide")) {
+      el("faRawHide").onclick = () => setRawVisible(false);
+    }
+    if (el("faRawUseA")) {
+      el("faRawUseA").onclick = () => {
+        if (!state.dateA) return;
+        state.rawDate = state.dateA;
+        state.rawLocalRows = null;
+        state.rawPage = 0;
+        if (el("faRawDate")) el("faRawDate").value = state.rawDate;
+        setRawVisible(true);
+        runRawLoad();
+      };
+    }
+    if (el("faRawUseB")) {
+      el("faRawUseB").onclick = () => {
+        if (!state.dateB) return;
+        state.rawDate = state.dateB;
+        state.rawLocalRows = null;
+        state.rawPage = 0;
+        if (el("faRawDate")) el("faRawDate").value = state.rawDate;
+        setRawVisible(true);
+        runRawLoad();
+      };
+    }
+    if (el("faRawUseHold")) {
+      el("faRawUseHold").onclick = () => {
+        if (!state.holdDate) return;
+        state.rawDate = state.holdDate;
+        state.rawLocalRows = null;
+        state.rawPage = 0;
+        if (el("faRawDate")) el("faRawDate").value = state.rawDate;
+        setRawVisible(true);
+        runRawLoad();
+      };
+    }
+    if (el("faRawDate")) {
+      el("faRawDate").onchange = () => {
+        state.rawDate = el("faRawDate").value;
+        state.rawLocalRows = null;
+        state.rawPage = 0;
+        state.rawHour = "";
+        state.rawExpiry = "";
+        if (state.rawVisible) runRawLoad();
+      };
+    }
+    if (el("faRawFile")) {
+      el("faRawFile").addEventListener("change", async () => {
+        const file = el("faRawFile").files && el("faRawFile").files[0];
+        if (!file) return;
+        setRawVisible(true);
+        state.rawBusy = true;
+        state.rawError = "";
+        paintRawWarn();
+        try {
+          await loadRawFromFile(file);
+          if (el("faRawDate") && state.rawDate) el("faRawDate").value = state.rawDate;
+          paintRawAll();
+        } catch (err) {
+          state.rawError = String(err.message || err);
+          paintRawWarn();
+        } finally {
+          state.rawBusy = false;
+          paintRawWarn();
+        }
+      });
+    }
+    if (el("faRawHour")) {
+      el("faRawHour").onchange = () => {
+        state.rawHour = el("faRawHour").value;
+        state.rawPage = 0;
+        runRawLoad();
+      };
+    }
+    if (el("faRawExpiry")) {
+      el("faRawExpiry").onchange = () => {
+        state.rawExpiry = el("faRawExpiry").value;
+        state.rawPage = 0;
+        runRawLoad();
+      };
+    }
+    if (el("faRawStrike")) {
+      el("faRawStrike").onchange = () => {
+        state.rawStrike = el("faRawStrike").value;
+        state.rawPage = 0;
+        runRawLoad();
+      };
+    }
+    if (el("faRawQ")) {
+      let qTimer = null;
+      el("faRawQ").addEventListener("input", () => {
+        state.rawQ = el("faRawQ").value;
+        clearTimeout(qTimer);
+        qTimer = setTimeout(() => {
+          state.rawPage = 0;
+          runRawLoad();
+        }, 280);
+      });
+    }
+    if (el("faRawPageSize")) {
+      el("faRawPageSize").onchange = () => {
+        state.rawPageSize = Number(el("faRawPageSize").value) || 100;
+        state.rawPage = 0;
+        runRawLoad();
+      };
+    }
+    if (el("faRawLoad")) el("faRawLoad").onclick = () => runRawLoad();
+    if (el("faRawPrev")) {
+      el("faRawPrev").onclick = () => {
+        if (state.rawPage <= 0) return;
+        state.rawPage -= 1;
+        runRawLoad();
+      };
+    }
+    if (el("faRawNext")) {
+      el("faRawNext").onclick = () => {
+        state.rawPage += 1;
+        runRawLoad();
+      };
+    }
+    if (el("faRawShowKeyCols")) {
+      el("faRawShowKeyCols").onclick = () => {
+        Object.keys(state.rawCols).forEach((c) => {
+          state.rawCols[c] = RAW_DEFAULT_COLS.includes(c);
+        });
+        if (!Object.values(state.rawCols).some(Boolean)) {
+          Object.keys(state.rawCols).slice(0, 12).forEach((c) => { state.rawCols[c] = true; });
+        }
+        paintRawCols();
+        paintRawTable();
+      };
+    }
+    if (el("faRawShowAllCols")) {
+      el("faRawShowAllCols").onclick = () => {
+        Object.keys(state.rawCols).forEach((c) => { state.rawCols[c] = true; });
+        paintRawCols();
+        paintRawTable();
+      };
+    }
     el("faModeCompare").onclick = () => {
       setView("compare");
       if (state.dates.length && !state.compare) runCompare();
@@ -1462,13 +2213,25 @@
       }
     };
     el("faRefreshFolders").onclick = () => refreshFolders();
+    el("faRefreshData").onclick = () => refreshLiveData();
     el("faUseFolder").onclick = () => {
-      const path = el("faPath").value.trim() || el("faFolder").value;
-      if (path) useFolder(path);
+      const path = el("faPath").value.trim() || el("faFolder").value || rememberedPath();
+      if (!path) {
+        state.error = "Paste the folder path (or pick a detected folder), then click Use path.";
+        paintWarn();
+        return;
+      }
+      useFolder(path);
     };
     el("faFolder").onchange = () => {
       el("faPath").value = el("faFolder").value;
     };
+    el("faPath").addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        el("faUseFolder").click();
+      }
+    });
     el("fhDate").onchange = async () => {
       state.holdDate = el("fhDate").value;
       await loadHoldMeta();
@@ -1506,6 +2269,47 @@
       state.holdFocusStrike = raw === "all" || raw === "" ? "all" : Number(raw);
       paintHoldAll();
     };
+    if (el("fhShowAllDays")) {
+      el("fhShowAllDays").onclick = () => {
+        Object.keys(state.holdVisible).forEach((k) => { state.holdVisible[k] = true; });
+        fillHoldDayControls();
+        paintHoldAll();
+      };
+    }
+    if (el("fhHideAllDays")) {
+      el("fhHideAllDays").onclick = () => {
+        Object.keys(state.holdVisible).forEach((k) => { state.holdVisible[k] = false; });
+        fillHoldDayControls();
+        paintHoldAll();
+      };
+    }
+    if (el("fhOnlyEntryLast")) {
+      el("fhOnlyEntryLast").onclick = () => {
+        const days = (state.holdPath && state.holdPath.days) || [];
+        if (!days.length) return;
+        const first = String(days[0].hold_day);
+        const last = String(days[days.length - 1].hold_day);
+        Object.keys(state.holdVisible).forEach((k) => {
+          state.holdVisible[k] = k === first || k === last;
+        });
+        state.holdCompareFrom = days[0].hold_day;
+        state.holdCompareTo = days[days.length - 1].hold_day;
+        fillHoldDayControls();
+        paintHoldAll();
+      };
+    }
+    if (el("fhCompareFrom")) {
+      el("fhCompareFrom").onchange = () => {
+        state.holdCompareFrom = Number(el("fhCompareFrom").value);
+        paintHoldAll();
+      };
+    }
+    if (el("fhCompareTo")) {
+      el("fhCompareTo").onchange = () => {
+        state.holdCompareTo = Number(el("fhCompareTo").value);
+        paintHoldAll();
+      };
+    }
     el("fhPrev").onclick = async () => {
       const next = shiftDate(state.holdDate, -1);
       if (!next) return;
@@ -1661,9 +2465,23 @@
     }
     if (el("faAlign")) el("faAlign").value = state.align;
     setView(state.view);
+    setRawVisible(state.rawVisible);
+    paintRawAll();
     fillFolders();
-    // Soft-discover local desk folders if available; do not auto-load them.
-    refreshFolders();
+    // Soft-discover local desk folders if available.
+    await refreshFolders();
+    const saved = rememberedPath();
+    if (saved && el("faPath") && !el("faPath").value) el("faPath").value = saved;
+    // Prefer restoring the saved live path on local desk.
+    if (saved) {
+      try {
+        await useFolder(saved, { quiet: true });
+        return;
+      } catch (err) {
+        state.error = String(err.message || err);
+        paintWarn();
+      }
+    }
     if (state.dates.length) {
       fillDates();
       try {

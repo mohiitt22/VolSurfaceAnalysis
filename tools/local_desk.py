@@ -249,6 +249,25 @@ def handle_fly_get(path: str, query: dict) -> dict:
             wing=wing,
             spread_width=spread_width,
         )
+    if path == "/api/fly/raw":
+        day = query.get("date", [""])[0]
+        offset = int(query.get("offset", ["0"])[0] or 0)
+        limit = int(query.get("limit", ["200"])[0] or 200)
+        hour = query.get("hour", [None])[0] or None
+        expiry = query.get("expiry", [None])[0] or None
+        q = query.get("q", [None])[0] or None
+        strike_raw = query.get("strike", [None])[0]
+        strike = float(strike_raw) if strike_raw not in (None, "") else None
+        return fly_source.raw_preview(
+            folder,
+            day,
+            offset=offset,
+            limit=limit,
+            hour=hour or None,
+            expiry=expiry or None,
+            q=q or None,
+            strike=strike,
+        )
     return {"ok": False, "error": f"Unknown fly endpoint {path}"}
 
 
