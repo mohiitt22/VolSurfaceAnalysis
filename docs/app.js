@@ -213,7 +213,7 @@ function paintChrome() {
   if (!title || !badges) return;
   if (CURRENT_TAB === "surface" || CURRENT_TAB === "spread" || CURRENT_TAB === "fly") {
     if (CURRENT_TAB === "fly") {
-      title.textContent = "Fly analysis";
+      title.textContent = "Structures Analysis";
       sub.textContent = "Hourly SNP chains by folder — day-vs-day spot, smile, fly and vertical-spread premiums near 60 DTE.";
     } else {
       title.textContent = CURRENT_TAB === "spread" ? "Spread analysis" : "SPX surface & butterfly lab";

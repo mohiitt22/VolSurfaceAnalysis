@@ -16,6 +16,7 @@
     rowCache: new Map(),
     source: "upload",
     view: "compare", // compare | hold
+    structure: "fly",
     dateA: null,
     dateB: null,
     hour: null,
@@ -44,7 +45,7 @@
     holdPath: null,
     holdVisible: {}, // hold_day -> boolean (default all true)
     holdCompareFrom: 0,
-    holdCompareTo: null, // null => last available
+    holdCompareTo: 1, // default H+0 → H+1
     // Raw parquet viewer
     rawVisible: false,
     rawDate: null,
@@ -95,7 +96,24 @@
   function plot(id, traces, title, x, y) {
     const node = el(id);
     if (!node || !window.Plotly) return;
-    Plotly.react(node, traces, layout(title, x, y), { responsive: true, displayModeBar: false });
+    const chartLayout = layout(title, x, y);
+    if (["fhFlyCurve", "fhSpreadCurve"].includes(id)) {
+      node.style.height = "460px";
+      chartLayout.margin.b = 140;
+      chartLayout.legend.y = -0.35;
+    }
+    const sourceId = {fhFlyBar:"fhFlyCurve", fhIvFlyBar:"fhFlyCurve", fhSpreadBar:"fhSpreadCurve", faFlyChg:"faFlyPrem", faSpreadChg:"faSpreadPrem"}[id];
+    const source = sourceId && el(sourceId);
+    const axisTraces = source && source.data ? source.data : traces;
+    if (sourceId || ["fhFlyCurve", "fhSpreadCurve", "faFlyPrem", "faSpreadPrem"].includes(id)) {
+      const values = axisTraces.flatMap(t => t.x || []).filter(v => Number.isFinite(v));
+      if (values.length) {
+        const lo = Math.min(...values), hi = Math.max(...values), pad = Math.max((hi-lo)*0.04, 25);
+        chartLayout.xaxis.range = [lo-pad, hi+pad];
+        chartLayout.xaxis.type = "linear";
+      }
+    }
+    Plotly.react(node, traces, chartLayout, { responsive: true, displayModeBar: false });
   }
 
   function barPlot(id, xs, ys, title, xlab, ylab, texts) {
@@ -237,7 +255,10 @@
         </div>
       </section>
       <section class="sa-block">
-        <h2>Analysis mode</h2>
+        <h2>Structures Analysis</h2>
+        <div class="sa-controls"><label>Structure
+          <select id="faStructure"><option value="fly">Fly analysis</option><option value="spread">Spread analysis</option></select>
+        </label></div>
         <div class="sa-nav">
           <button type="button" id="faModeCompare" class="fa-mode-btn active">Day vs day compare</button>
           <button type="button" id="faModeHold" class="fa-mode-btn">Same-contract hold path</button>
@@ -411,7 +432,7 @@
       </section>
       <section class="sa-block">
         <h2>Hold-day selection &amp; compare</h2>
-        <p class="sa-note">Default: <b>all hold days</b> drawn on the same overlay charts. Toggle days on/off. Pick any two hold days for pair compare (e.g. hold+1 vs hold+2, not only entry vs last).</p>
+        <p class="sa-note">Default: <b>all hold days</b> drawn on the same overlay charts. Toggle days on/off. Comparison starts at <b>H+0 → H+1</b>. Use Previous / Next window to move the pair within the loaded hold days, or choose any pair manually.</p>
         <div class="sa-nav" id="fhDayToggles"></div>
         <div class="sa-nav">
           <button type="button" id="fhShowAllDays">Show all days</button>
@@ -426,6 +447,7 @@
             <select id="fhCompareTo"></select>
           </label>
         </div>
+        <div class="sa-nav"><button type="button" id="fhPrevPair" disabled>◀ Previous window</button><button type="button" id="fhNextPair" disabled>Next window ▶</button></div>
         <div id="fhPairCards" class="sa-summary"></div>
       </section>
       <section class="sa-block">
@@ -1052,7 +1074,7 @@
     const idxs = days.map((d) => d.hold_day);
     if (!idxs.includes(state.holdCompareFrom)) state.holdCompareFrom = idxs[0] || 0;
     if (state.holdCompareTo == null || !idxs.includes(state.holdCompareTo)) {
-      state.holdCompareTo = idxs[idxs.length - 1] || 0;
+      state.holdCompareTo = idxs[1] ?? idxs[0] ?? 0;
     }
   }
 
@@ -1117,6 +1139,10 @@
       };
     });
 
+    const fromIndex = days.findIndex(d => d.hold_day === state.holdCompareFrom);
+    const toIndex = days.findIndex(d => d.hold_day === state.holdCompareTo);
+    el("fhPrevPair").disabled = Math.min(fromIndex,toIndex) <= 0;
+    el("fhNextPair").disabled = Math.min(fromIndex,toIndex) < 0 || Math.max(fromIndex,toIndex) >= days.length-1;
     const opts = days.map((d) => `<option value="${d.hold_day}">H+${d.hold_day} · ${d.date} · ${fmt(d.dte, 0)} DTE</option>`).join("");
     if (el("fhCompareFrom")) {
       el("fhCompareFrom").innerHTML = opts;
@@ -1248,8 +1274,11 @@
           x: rows.map((r) => structureKey(r, "fly")),
           y: rows.map((r) => r.prem),
           mode: "lines+markers",
-          name: sideMode === "both" ? `${dayLabel(d)} ${side}` : dayLabel(d),
-          line: { color: sideMode === "both" ? SIDE_COLORS[side] : dayColor, dash: sideDash(side) },
+          name: dayLabel(d),
+          legendgroup: dayLabel(d),
+          showlegend: side === sides[0],
+          hovertemplate: `${dayLabel(d)} ${side}<br>%{x}: %{y}<extra></extra>`,
+          line: { color: dayColor, dash: sideDash(side) },
         };
       }));
       plot("fhFlyCurve", flyOverlay,
@@ -1266,8 +1295,11 @@
           x: rows.map((r) => structureKey(r, "spread")),
           y: rows.map((r) => r.prem),
           mode: "lines+markers",
-          name: sideMode === "both" ? `${dayLabel(d)} ${side}` : dayLabel(d),
-          line: { color: sideMode === "both" ? SIDE_COLORS[side] : dayColor, dash: sideDash(side) },
+          name: dayLabel(d),
+          legendgroup: dayLabel(d),
+          showlegend: side === sides[0],
+          hovertemplate: `${dayLabel(d)} ${side}<br>%{x}: %{y}<extra></extra>`,
+          line: { color: dayColor, dash: sideDash(side) },
         };
       }));
       plot("fhSpreadCurve", sprOverlay,
@@ -1280,8 +1312,8 @@
         const flyDx = flies.map((r) => r.b.prem - r.a.prem);
         const ivDx = flies.map((r) => r.b.iv_fly - r.a.iv_fly);
         const sprDx = spreads.map((r) => r.b.prem - r.a.prem);
-        const barXs = flies.map((r) => sideMode === "both" ? `${r.side}:${r.key}` : r.key);
-        const sprXs = spreads.map((r) => sideMode === "both" ? `${r.side}:${r.key}` : r.key);
+        const barXs = flies.map((r) => r.key);
+        const sprXs = spreads.map((r) => r.key);
         el("fhAllCards").innerHTML = [
           ["Pair", `${dayLabel(fromDay)} → ${dayLabel(toDay)}`],
           ["Side", sideMode === "both" ? "Calls + Puts" : sideMode],
@@ -1324,7 +1356,7 @@
             <th>Spr from</th><th>Spr to</th><th>Δ Spr</th>
             <th>Δ IV gap</th>
           </tr></thead>
-          <tbody>${flies.map((fly) => {
+          <tbody>${(state.structure === "fly" ? flies : spreads).map((fly) => {
             const spr = spreads.find((s) => s.key === fly.key && s.side === fly.side);
             return `<tr>
               <td>${fly.side || ""}</td>
@@ -1746,24 +1778,25 @@
     const sides = state.side === "both" ? ["call", "put"] : [state.side];
     const focus = state.focusStrike != null ? Number(state.focusStrike) : null;
     sides.forEach((side, idx) => {
-      const colorA = idx === 0 ? "#58a6ff" : "#a371f7";
-      const colorB = idx === 0 ? "#3dba7a" : "#f0883e";
+      const colorA = "#58a6ff";
+      const colorB = "#f0883e";
       const aa = a.filter((r) => r.side === side);
       const bb = b.filter((r) => r.side === side);
       tracesPrem.push(
-        { x: aa.map((r) => xOf(r, "fly")), y: aa.map((r) => r.prem), mode: "lines+markers", name: `A ${side}`, line: { color: colorA } },
-        { x: bb.map((r) => xOf(r, "fly")), y: bb.map((r) => r.prem), mode: "lines+markers", name: `B ${side}`, line: { color: colorB } },
+        { x: aa.map((r) => xOf(r, "fly")), y: aa.map((r) => r.prem), mode: "lines+markers", name: `A ${side}`, line: { color: colorA, dash: sideDash(side) } },
+        { x: bb.map((r) => xOf(r, "fly")), y: bb.map((r) => r.prem), mode: "lines+markers", name: `B ${side}`, line: { color: colorB, dash: sideDash(side) } },
       );
       const matched = matchPairs(aa, bb, "fly");
       tracesChg.push({
         x: matched.map((r) => r.x),
         y: matched.map((r) => r.b.prem - r.a.prem),
-        mode: "lines+markers",
+        type: "bar",
+        marker: { color: matched.map(r => r.b.prem >= r.a.prem ? "#3dba7a" : "#f85149") },
         name: `${side} B−A`,
       });
       tracesIv.push(
-        { x: aa.map((r) => xOf(r, "fly")), y: aa.map((r) => r.iv_fly), mode: "lines+markers", name: `A ${side} IV fly`, line: { color: colorA } },
-        { x: bb.map((r) => xOf(r, "fly")), y: bb.map((r) => r.iv_fly), mode: "lines+markers", name: `B ${side} IV fly`, line: { color: colorB } },
+        { x: aa.map((r) => xOf(r, "fly")), y: aa.map((r) => r.iv_fly), mode: "lines+markers", name: `A ${side} IV fly`, line: { color: colorA, dash: sideDash(side) } },
+        { x: bb.map((r) => xOf(r, "fly")), y: bb.map((r) => r.iv_fly), mode: "lines+markers", name: `B ${side} IV fly`, line: { color: colorB, dash: sideDash(side) } },
       );
     });
     plot("faFlyPrem", tracesPrem, "Fly premium", xLabel(), "Premium");
@@ -1811,24 +1844,25 @@
     const sides = state.side === "both" ? ["call", "put"] : [state.side];
     const focus = state.focusStrike != null ? Number(state.focusStrike) : null;
     sides.forEach((side, idx) => {
-      const colorA = idx === 0 ? "#58a6ff" : "#a371f7";
-      const colorB = idx === 0 ? "#3dba7a" : "#f0883e";
+      const colorA = "#58a6ff";
+      const colorB = "#f0883e";
       const aa = a.filter((r) => r.side === side);
       const bb = b.filter((r) => r.side === side);
       tracesPrem.push(
-        { x: aa.map((r) => xOf(r, "spread")), y: aa.map((r) => r.prem), mode: "lines+markers", name: `A ${side}`, line: { color: colorA } },
-        { x: bb.map((r) => xOf(r, "spread")), y: bb.map((r) => r.prem), mode: "lines+markers", name: `B ${side}`, line: { color: colorB } },
+        { x: aa.map((r) => xOf(r, "spread")), y: aa.map((r) => r.prem), mode: "lines+markers", name: `A ${side}`, line: { color: colorA, dash: sideDash(side) } },
+        { x: bb.map((r) => xOf(r, "spread")), y: bb.map((r) => r.prem), mode: "lines+markers", name: `B ${side}`, line: { color: colorB, dash: sideDash(side) } },
       );
       const matched = matchPairs(aa, bb, "spread");
       tracesChg.push({
         x: matched.map((r) => r.x),
         y: matched.map((r) => r.b.prem - r.a.prem),
-        mode: "lines+markers",
+        type: "bar",
+        marker: { color: matched.map(r => r.b.prem >= r.a.prem ? "#3dba7a" : "#f85149") },
         name: `${side} B−A`,
       });
       tracesGap.push(
-        { x: aa.map((r) => xOf(r, "spread")), y: aa.map((r) => r.iv_gap), mode: "lines+markers", name: `A ${side} IV gap`, line: { color: colorA } },
-        { x: bb.map((r) => xOf(r, "spread")), y: bb.map((r) => r.iv_gap), mode: "lines+markers", name: `B ${side} IV gap`, line: { color: colorB } },
+        { x: aa.map((r) => xOf(r, "spread")), y: aa.map((r) => r.iv_gap), mode: "lines+markers", name: `A ${side} IV gap`, line: { color: colorA, dash: sideDash(side) } },
+        { x: bb.map((r) => xOf(r, "spread")), y: bb.map((r) => r.iv_gap), mode: "lines+markers", name: `B ${side} IV gap`, line: { color: colorB, dash: sideDash(side) } },
       );
     });
     plot("faSpreadPrem", tracesPrem, "Spread premium", xLabel(), "Premium");
@@ -2394,12 +2428,14 @@
     if (el("fhCompareFrom")) {
       el("fhCompareFrom").onchange = () => {
         state.holdCompareFrom = Number(el("fhCompareFrom").value);
+        fillHoldDayControls();
         paintHoldAll();
       };
     }
     if (el("fhCompareTo")) {
       el("fhCompareTo").onchange = () => {
         state.holdCompareTo = Number(el("fhCompareTo").value);
+        fillHoldDayControls();
         paintHoldAll();
       };
     }
@@ -2549,11 +2585,53 @@
     el("faRun").onclick = () => runCompare();
   }
 
+  function applyStructureView() {
+    const fly = state.structure === "fly";
+    const show = (id, yes, parent) => { const n = el(id); if (n) (parent ? n.closest(parent) : n).hidden = !yes; };
+    show("faFlyTitle", fly, "section"); show("faSpreadTitle", !fly, "section");
+    show("faFlyTable", fly, ".sa-scroll"); show("faSpreadTable", !fly, ".sa-scroll");
+    ["faWing","fhWing"].forEach(id => show(id, fly, "label"));
+    ["faSpreadWidth","fhSpreadWidth"].forEach(id => show(id, !fly, "label"));
+    ["fhFlyCurve","fhFlyBar","fhIvFlyBar","fhDodBar","fhFlyPath","fhFlyPathBar","fhIvFlyPath"].forEach(id => show(id, fly));
+    ["fhSpreadCurve","fhSpreadBar","fhSpreadPath","fhSpreadPathBar"].forEach(id => show(id, !fly));
+    const irrelevant = text => fly ? /spread|\bspr\b|IV gap/i.test(text) : /fly/i.test(text);
+    ["fhAllCards","fhFocusCards","faFocusCards"].forEach(id => {
+      const n = el(id); if (n) Array.from(n.children).forEach(c => { c.hidden = irrelevant(c.querySelector("em")?.textContent || ""); });
+    });
+    ["fhAllTable","fhFocusTable"].forEach(id => {
+      const table = el(id); if (!table) return;
+      const heads = Array.from(table.querySelectorAll("thead th"));
+      Array.from(table.rows).forEach(row => Array.from(row.cells).forEach((cell,i) => { cell.hidden = irrelevant(heads[i]?.textContent || ""); }));
+    });
+    const detail = el("faFocusDetail");
+    if (detail) detail.querySelectorAll("tbody tr").forEach(row => { row.hidden = irrelevant(row.cells[0]?.textContent || ""); });
+  }
+
+  function shiftHoldPair(step) {
+    const days = state.holdPath?.days || [];
+    const a = days.findIndex(d => d.hold_day === state.holdCompareFrom);
+    const b = days.findIndex(d => d.hold_day === state.holdCompareTo);
+    if (a < 0 || b < 0 || Math.min(a,b)+step < 0 || Math.max(a,b)+step >= days.length) return;
+    state.holdCompareFrom = days[a+step].hold_day;
+    state.holdCompareTo = days[b+step].hold_day;
+    fillHoldDayControls(); paintHoldAll(); applyStructureView();
+  }
+
   async function mount(root) {
     ensureStyle();
     if (root.dataset.ready !== READY) {
       root.innerHTML = shell();
       bind();
+      el("faStructure").onchange = () => {
+        state.structure = el("faStructure").value;
+        paintHoldAll();
+        applyStructureView();
+        window.dispatchEvent(new Event("resize"));
+      };
+      el("fhPrevPair").onclick = () => shiftHoldPair(-1);
+      el("fhNextPair").onclick = () => shiftHoldPair(1);
+      new MutationObserver(applyStructureView).observe(root, {childList:true, subtree:true});
+      applyStructureView();
       root.dataset.ready = READY;
     }
     if (el("faAlign")) el("faAlign").value = state.align;

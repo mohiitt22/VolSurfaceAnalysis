@@ -584,3 +584,6 @@ footer { padding: 14px 24px 30px; color: var(--muted); font-size: 12px; border-t
   .analysis-hero, .panel-header, .top { flex-wrap: wrap; }
   .nav-tab { white-space: normal; }
 }
+
+/* Structure picker: hide inactive controls, charts and table cells. */
+#viewFly [hidden] { display: none !important; }
