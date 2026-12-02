@@ -15,6 +15,35 @@ relative value**, not minimum surface RMSE.
 
 ## Dashboard
 
+### ES Options Desk
+
+Open **ES Options Desk** from the VolSurface navigation. To start a local copy
+with an automatically refreshed capture folder, run this from the repository root:
+
+```powershell
+python tools/es_chain_desk.py "C:\path\to\ES Data" --port 8777
+```
+
+Open [the local desk](http://127.0.0.1:8777/es-chain/). Point the server at the
+logger root to include its `hour` and `minute` archives, or at a folder of
+CSV, TSV or tab-delimited text exports. **Refresh files** rereads the folder.
+The browser can also read a folder directly with **Choose folder** on supported
+browsers. **Open files** loads a one-time selection. The local server binds to
+loopback and the desk reads capture data locally.
+
+The desk compares captures within the same option series, futures contract and
+expiry, when supplied. It defaults to the previous available date at the same
+clock time, or that day's most recent capture when the time is missing.
+Historical premiums can use exact strikes or nearest listed deltas within
+observed coverage. Smile risk reversal is put IV minus call IV. The risk reversal
+structure buys the put and sells the call. Smile curvature
+is the mean of wing IVs minus ATM IV. Premium z-scores and percentiles use prior
+observations from the chosen sample. Exact expiry and individual leg Greeks
+can be blank in older files. Synthetic bid and ask are leg-based marks in index
+points, with Greeks shown in source units.
+
+### SPX relative-value dashboard
+
 `dashboard/` is a static desk for any structure × date:
 
 - **CHEAP / EXPENSIVE / CANNOT DECIDE** using residual + historical z

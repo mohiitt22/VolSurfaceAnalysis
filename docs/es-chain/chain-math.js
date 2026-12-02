@@ -1,0 +1,178 @@
+(function (root) {
+  "use strict";
+  const greeks = ["delta", "gamma", "vega", "theta", "rho"];
+  const fields = ["strike", "moneyness", "bid", "ask", "bid_size", "ask_size", "last", "theo",
+    "iv", "volume", "open_interest", ...greeks];
+  const finite = Number.isFinite;
+  const number = value => value?.trim() && finite(Number(value)) ? Number(value) : null;
+  const key = (side, strike) => side + ":" + strike;
+
+  function records(text, separator) {
+    const rows = [];
+    let row = [], value = "", quoted = false;
+    for (let i = 0; i < text.length; i++) {
+      const char = text[i];
+      if (char === '"' && quoted && text[i + 1] === '"') { value += '"'; i++; }
+      else if (char === '"' && (quoted || !value)) quoted = !quoted;
+      else if (char === separator && !quoted) { row.push(value); value = ""; }
+      else if (char === "\n" && !quoted) {
+        row.push(value.replace(/\r$/, ""));
+        rows.push(row);
+        row = []; value = "";
+      } else value += char;
+    }
+    if (row.length || value) rows.push([...row, value.replace(/\r$/, "")]);
+    return rows;
+  }
+
+  function parse(text, name) {
+    const firstLine = text.split("\n", 1)[0];
+    const [header, ...rows] = records(text.replace(/^\uFEFF/, ""), firstLine.includes("\t") ? "\t" : ",");
+    const columns = new Map((header || []).map((field, index) => [field.trim().toLowerCase(), index]));
+    const groups = new Map();
+    if (!["option_type", "strike"].every(field => columns.has(field))) return [];
+    for (const row of rows) {
+      const get = field => row[columns.get(field)]?.trim() || "";
+      const side = get("option_type").toUpperCase();
+      const stamp = get("scheduled_at") || get("captured_at");
+      const time = Date.parse(stamp);
+      const strike = number(get("strike"));
+      if (!["PUT", "CALL"].includes(side) || !(strike > 0) || !finite(time)) continue;
+      const expiry = get("expiry");
+      const futures = get("futures_contract");
+      const option = get("option_contract") || get("source_option_contract").replace(/:[PC]:[^:]+$/i, "") || "Unidentified series";
+      const series = JSON.stringify([option, futures, expiry]);
+      const id = series + "@" + time;
+      if (!groups.has(id)) {
+        groups.set(id, { id, series, option, expiry, futures, stamp, time,
+          date: get("trading_date") || stamp.slice(0, 10), clock: stamp.slice(11, 16),
+          forward: null, atm: null, name, priority: name.startsWith("hour/") ? 2 : name.startsWith("minute/") ? 0 : 1,
+          rows: new Map() });
+      }
+      const capture = groups.get(id);
+      capture.forward ??= number(get("forward"));
+      capture.atm ??= number(get("atm_iv"));
+      const quote = Object.fromEntries(fields.map(field => [field, number(get(field))]));
+      quote.side = side;
+      quote.status = get("quote_status");
+      quote.mid = finite(quote.bid) && finite(quote.ask) && quote.bid >= 0 && quote.ask >= quote.bid && quote.ask > 0
+        ? (quote.bid + quote.ask) / 2 : null;
+      capture.rows.set(key(side, strike), quote);
+    }
+    return [...groups.values()].map(capture => {
+      const rows = [...capture.rows.values()];
+      const forwards = rows.filter(row => finite(row.moneyness)).map(row => row.strike * Math.exp(-row.moneyness)).sort((a, b) => a - b);
+      capture.forward ??= forwards[Math.floor(forwards.length / 2)] ?? null;
+      for (const row of rows) if (capture.forward > 0) row.moneyness ??= Math.log(row.strike / capture.forward);
+      capture.sides = Object.fromEntries(["PUT", "CALL"].map(side => [side, rows.filter(row => row.side === side).sort((a, b) => a.strike - b.strike)]));
+      return capture;
+    });
+  }
+
+  function combine(files) {
+    const unique = new Map();
+    for (const capture of files.flat()) {
+      const existing = unique.get(capture.id);
+      if (!existing || existing.priority < capture.priority ||
+          (existing.priority === capture.priority && existing.rows.size < capture.rows.size)) unique.set(capture.id, capture);
+    }
+    return [...unique.values()].sort((a, b) => a.time - b.time);
+  }
+
+  function interpolate(rows, target, x) {
+    const points = rows.filter(row => row.iv > 0 && finite(x(row))).sort((a, b) => x(a) - x(b));
+    if (!points.length || target == null || target < x(points[0]) || target > x(points.at(-1))) return null;
+    let previous = points[0];
+    for (const point of points) {
+      if (x(point) === target) return point.iv;
+      if (x(point) > target) return previous.iv + (point.iv - previous.iv) * (target - x(previous)) / (x(point) - x(previous));
+      previous = point;
+    }
+    return null;
+  }
+
+  function smile(capture, target) {
+    if (!capture) return {};
+    const { CALL, PUT } = capture.sides;
+    const absDelta = row => finite(row.delta) ? Math.abs(row.delta) : null;
+    const call = interpolate(CALL, target, absDelta);
+    const put = interpolate(PUT, target, absDelta);
+    const atm = capture.atm ?? interpolate([...CALL, ...PUT], 0, row => row.moneyness);
+    return { atm, call, put,
+      rr: finite(call) && finite(put) ? put - call : null,
+      bf: [call, put, atm].every(finite) ? (call + put) / 2 - atm : null,
+      putSkew: [put, atm].every(finite) ? put - atm : null,
+      callSkew: [call, atm].every(finite) ? call - atm : null };
+  }
+
+  function price(capture, legs) {
+    if (!capture || !legs.length || new Set(legs.map(leg => key(leg.side, leg.strike))).size !== legs.length) return null;
+    const rows = legs.map(leg => capture.rows.get(key(leg.side, leg.strike)));
+    if (rows.some(row => !row)) return null;
+    const sum = field => rows.every(row => finite(row[field]))
+      ? rows.reduce((total, row, i) => total + row[field] * legs[i].qty, 0) : null;
+    const quoted = rows.every(row => finite(row.mid));
+    const market = (buying) => quoted ? rows.reduce((total, row, i) => {
+      const qty = legs[i].qty;
+      const quote = (qty > 0) === buying ? row.ask : row.bid;
+      return total + qty * quote;
+    }, 0) : null;
+    const bid = market(false), ask = market(true);
+    return { ...Object.fromEntries(greeks.map(field => [field, sum(field)])),
+      mid: sum("mid"), theo: sum("theo"), bid, ask,
+      width: quoted ? ask - bid : null, rows };
+  }
+
+  function remap(capture, base, legs, mode) {
+    if (mode === "strike" || !capture || capture.id === base.id) return legs;
+    const mapped = legs.map(leg => {
+      const anchor = base.rows.get(key(leg.side, leg.strike));
+      if (!anchor || !finite(anchor.delta)) return null;
+      const target = Math.abs(anchor.delta);
+      const rows = capture.sides[leg.side].filter(row => finite(row.delta));
+      const deltas = rows.map(row => Math.abs(row.delta));
+      if (!deltas.length || target < Math.min(...deltas) || target > Math.max(...deltas)) return null;
+      const [nearest] = rows.reduce(([best, gap], row) => {
+        const distance = Math.abs(Math.abs(row.delta) - target);
+        return distance < gap ? [row, distance] : [best, gap];
+      }, [null, Infinity]);
+      return { ...leg, strike: nearest.strike };
+    });
+    return mapped.includes(null) ? [] : mapped;
+  }
+
+  function stat(value, history) {
+    const prior = history.filter(finite);
+    const n = prior.length;
+    const mean = n ? prior.reduce((a, b) => a + b, 0) / n : null;
+    const sd = n > 1 ? Math.sqrt(prior.reduce((sum, item) => sum + (item - mean) ** 2, 0) / (n - 1)) : null;
+    const tolerance = 1e-8;
+    return { n, mean, sd,
+      z: finite(value) && sd > tolerance ? (value - mean) / sd : null,
+      percentile: finite(value) && n ? 100 * prior.reduce((sum, item) =>
+        sum + (Math.abs(item - value) <= tolerance ? 0.5 : item < value ? 1 : 0), 0) / n : null };
+  }
+
+  function history(captures, base, mode) {
+    const eligible = captures.filter(capture => capture.time <= base.time);
+    if (mode === "all") return eligible;
+    const daily = new Map();
+    for (const capture of eligible) {
+      if (mode === "clock" && capture.clock !== base.clock) continue;
+      daily.set(capture.date, capture);
+    }
+    return [...daily.values()];
+  }
+
+  function structure(kind, side, strike, first, second, other) {
+    const leg = (price, qty, option = side) => ({ side: option, strike: price, qty });
+    const direction = side === "CALL" ? 1 : -1;
+    if (kind === "single") return [leg(strike, 1)];
+    if (kind === "vertical") return [leg(strike, 1), leg(strike + direction * first, -1)];
+    if (kind === "rr") return [leg(other, 1, "PUT"), leg(strike, -1, "CALL")];
+    if (kind === "strangle") return [leg(strike, 1, "CALL"), leg(other, 1, "PUT")];
+    return [leg(strike - first, 1), leg(strike, -2), leg(strike + second, 1)];
+  }
+
+  root.ChainMath = { combine, greeks, history, key, parse, price, remap, smile, stat, structure };
+})(globalThis);

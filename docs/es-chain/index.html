@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ES Options Desk | VolSurface</title>
+  <link rel="stylesheet" href="desk.css">
+  <script defer src="chain-math.js"></script>
+  <script defer src="desk.js"></script>
+</head>
+<body>
+  <header class="top">
+    <div class="shell masthead"><a href="../">VolSurface</a><span class="divider"></span><span>ES Options Desk</span></div>
+  </header>
+  <main class="shell">
+    <section class="heading">
+      <div><h1>ES Options Desk</h1><p id="status" role="status">Looking for ES capture files…</p></div>
+      <div class="actions">
+        <button id="open">Choose folder</button>
+        <button id="refresh" class="primary">Refresh files</button>
+        <input type="file" id="folder" webkitdirectory multiple hidden>
+        <label class="file-link" for="files">Open files</label>
+        <input type="file" id="files" accept=".csv,.tsv,.txt" multiple>
+      </div>
+    </section>
+    <p id="notice" class="notice" hidden></p>
+    <div id="workspace" hidden>
+      <section class="panel controls" aria-label="Capture selection">
+        <label>Option series<select id="series"></select></label>
+        <label>Current date<select id="date"></select></label>
+        <label>Current capture<select id="capture"></select></label>
+        <label>Compare date<select id="priorDate"></select></label>
+        <label>Compare capture<select id="priorCapture"></select></label>
+        <label>Wing delta<select id="wingDelta"><option value=".1">10Δ</option><option value=".15">15Δ</option><option value=".25" selected>25Δ</option><option value=".35">35Δ</option></select></label>
+      </section>
+      <p class="context" id="context"></p>
+      <nav class="tabs" aria-label="Desk views">
+        <button data-view="market" aria-pressed="true">Smile &amp; Chain</button>
+        <button data-view="structures" aria-pressed="false">Structures</button>
+        <button data-view="history" aria-pressed="false">Historical</button>
+        <button data-view="both" aria-pressed="false">Compare &amp; History</button>
+      </nav>
+      <div id="viewGrid">
+        <section id="market" class="section">
+          <div id="metrics" class="cards"></div>
+          <article class="panel chart-panel">
+            <div class="section-head"><div><h2>Volatility smile</h2><p>RR = put IV − call IV. Curvature = average wing IV − ATM IV.</p></div>
+              <label>Horizontal axis<select id="axis"><option value="moneyness">Log moneyness (%)</option><option value="strike">Strike</option><option value="delta">Signed delta (%)</option></select></label>
+            </div>
+            <div class="chart"><canvas id="smileChart" aria-label="Implied volatility by strike, delta or moneyness" role="img"></canvas></div>
+            <div id="smileLegend" class="legend"></div>
+          </article>
+          <article class="panel full-detail">
+            <div class="section-head"><div><h2>Option chain</h2><p>Current quotes and change versus the same listed strike</p></div>
+              <label>Side<select id="chainSide"><option value="all">Calls &amp; puts</option><option>CALL</option><option>PUT</option></select></label>
+            </div>
+            <div id="chainTable" class="table-scroll tall"></div>
+          </article>
+        </section>
+        <section id="structures" class="section" hidden>
+          <article class="panel">
+            <div class="section-head"><div><h2>Structure builder</h2><p>Positive quantities buy legs. Negative quantities sell legs.</p></div>
+              <label>Comparison basis<select id="match"><option value="strike">Fixed strikes</option><option value="delta">Nearest listed delta per leg</option></select></label>
+            </div>
+            <div class="controls builder">
+              <label>Structure<select id="kind">
+                <option value="vertical">Vertical spread</option><option value="fly">Butterfly</option><option value="deep">Deep OTM butterfly</option><option value="single">Naked call / put</option><option value="rr">Risk reversal</option><option value="strangle">Strangle</option><option value="custom">Custom spread</option>
+              </select></label>
+              <label id="sideField">Side<select id="side"><option>PUT</option><option>CALL</option></select></label>
+              <label id="strikeField"><span id="strikeLabel">Long strike</span><select id="strike"></select></label>
+              <label id="otherField" hidden><span id="otherLabel">Put strike</span><select id="other"></select></label>
+              <label id="widthField">Wing / vertical width<input id="width" type="number" min="0.01" step="any" value="50"></label>
+              <label id="rightField" hidden>Upper wing width<input id="right" type="number" min="0.01" step="any" value="50"></label>
+              <label id="deepField" hidden>Max absolute delta (%)<input id="deep" type="number" min="1" max="50" value="15"></label>
+            </div>
+            <div id="legEditor" hidden></div>
+            <p id="legsSummary" class="context"></p>
+            <div id="structureTable" class="table-scroll"></div>
+          </article>
+          <article class="panel full-detail">
+            <div class="section-head"><div><h2>Structure scanner</h2><p>Click a strike to inspect the legs and premium history. <span id="scanSample"></span></p></div>
+              <label>Sort by<select id="sort"><option value="strike">Strike</option><option value="zlo">Lowest premium z</option><option value="zhi">Highest premium z</option><option value="pct">Lowest percentile</option><option value="width">Tightest market</option></select></label>
+            </div>
+            <div id="scanner" class="table-scroll tall"></div>
+          </article>
+        </section>
+        <section id="history" class="section" hidden>
+          <article class="panel">
+            <div class="section-head"><div><h2>Historical analysis</h2><p id="historyDescription"></p></div></div>
+            <div class="controls history-controls">
+              <label>Sample<select id="sample"><option value="daily">Last available each day</option><option value="clock">Same clock time each day</option><option value="all">All captures</option></select></label>
+              <label>Metric<select id="metric">
+                <option value="mid">Structure midpoint</option><option value="bid">Structure bid</option><option value="ask">Structure ask</option><option value="theo">Structure theo</option>
+                <option value="delta">Net delta</option><option value="gamma">Net gamma</option><option value="vega">Net vega</option><option value="theta">Net theta</option><option value="rho">Net rho</option>
+                <option value="atm">ATM IV</option><option value="rr">Risk reversal (put IV − call IV)</option><option value="bf">Smile curvature</option><option value="putSkew">Put skew</option><option value="callSkew">Call skew</option>
+              </select></label>
+              <label>View overlay<select id="secondary"><option value="">None</option><option value="call">Naked call midpoint</option><option value="put">Naked put midpoint</option><option value="both">Both naked midpoints</option></select></label>
+            </div>
+            <div id="historyStats" class="cards stats"></div>
+            <div class="chart"><canvas id="historyChart" aria-label="Selected metric through capture history" role="img"></canvas></div>
+            <div id="historyLegend" class="legend"></div>
+          </article>
+          <article class="panel">
+            <div class="section-head"><div><h2>Historical observations</h2><p>Z uses the prior sample standard deviation. Percentiles give half weight to ties.</p></div>
+              <button id="download">Download CSV</button></div>
+            <div id="historyTable" class="table-scroll tall"></div>
+          </article>
+        </section>
+      </div>
+      <footer>Premiums in index points. IV and smile differences use vol points where indicated. Greeks use the source’s units. Multi-leg bid and ask are computed from individual leg quotes.</footer>
+    </div>
+  </main>
+</body>
+</html>
