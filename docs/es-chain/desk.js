@@ -14,7 +14,7 @@ const smileFields = ["atm", "rr", "bf", "putSkew", "callSkew"];
 const hues = ["#70e3c1", "#8abaff", "#ffbf7b", "#e4a6fb"];
 const filePattern = /\.(csv|tsv|txt)$/i;
 let captures = [], seriesCaptures = [], current, compare, legs = [], custom = [];
-let view = "market", directory = null, manual = null, loading = false, fileCache = new Map(), historyRows = [];
+let view = "market", activeSource = { kind: "local" }, loading = false, fileCache = new Map(), historyRows = [];
 
 function populate(id, entries, desired, fallback) {
   const element = $(id);
@@ -32,26 +32,35 @@ function notice(message) {
 async function directoryFiles(folder, parent = "") {
   const result = [];
   for await (const item of folder.values()) {
-    if (item.kind === "directory" && !parent && ["hour", "minute"].includes(item.name)) {
-      result.push(...await directoryFiles(item, item.name + "/"));
+    if (item.kind === "directory" && ((!parent && (/^\d+\s*DTE$/i.test(item.name) || ["hour", "minute"].includes(item.name))) ||
+        (/^\d{4}-\d{2}-\d{2}$/.test(item.name) && /^\d+\s*DTE$/i.test(folder.name)))) {
+      result.push(...await directoryFiles(item, parent + item.name + "/"));
     } else if (item.kind === "file" && filePattern.test(item.name)) {
-      const file = await item.getFile();
-      result.push({ name: parent + file.name, version: file.lastModified + ":" + file.size, read: () => file.text() });
+      const name = parent + item.name;
+      try {
+        const file = await item.getFile();
+        result.push({ name, version: file.lastModified + ":" + file.size, read: () => file.text() });
+      } catch (error) {
+        result.push({ name, read: () => { throw error; } });
+      }
     }
   }
-  return result;
+  return result.sort((a, b) => a.name.localeCompare(b.name));
 }
 
 function entriesFromFiles(files, folderSelection) {
   return Array.from(files).flatMap(file => {
     if (!filePattern.test(file.name)) return [];
     const name = file.webkitRelativePath.split("/").slice(1).join("/") || file.name;
-    if (folderSelection && name.includes("/") && !/^(hour|minute)\/[^/]+$/.test(name)) return [];
+    if (folderSelection && name.includes("/") && !/^(?:(?:hour|minute)|(?:\d+\s*DTE\/)?\d{4}-\d{2}-\d{2})\/[^/]+$/i.test(name)) return [];
     return [{ name, version: file.lastModified + ":" + file.size, read: () => file.text() }];
   });
 }
 
 async function localFiles() {
+  if (!["127.0.0.1", "localhost", "[::1]"].includes(location.hostname)) {
+    throw new Error("Use Choose folder to connect your ES Data folder, or Open files to load specific exports.");
+  }
   const endpoint = new URL("../_chain/", location.href);
   const response = await fetch(new URL("catalog", endpoint), { cache: "no-store" });
   if (!response.ok || !response.headers.get("Content-Type")?.includes("application/json")) {
@@ -79,51 +88,70 @@ function savedFolder(handle) {
       const db = request.result;
       const transaction = db.transaction("settings", handle === undefined ? "readonly" : "readwrite");
       const store = transaction.objectStore("settings");
-      const entry = handle === undefined ? store.get("folder") : store.put(handle, "folder");
+      const folderKey = ["127.0.0.1", "localhost", "[::1]"].includes(location.hostname) ? "dte-preview-folder" : "folder";
+      const entry = handle === undefined ? store.get(folderKey) : store.put(handle, folderKey);
       transaction.oncomplete = () => { db.close(); resolve(entry.result); };
       transaction.onabort = () => { db.close(); resolve(null); };
     };
   });
 }
 
-async function refresh({ reset = false, ask = false } = {}) {
+async function refresh({ selection = activeSource, reset = false, ask = false } = {}) {
   if (loading) return;
   loading = true;
   for (const id of ["refresh", "open", "files"]) $(id).disabled = true;
   $("status").textContent = "Reading capture files…";
   try {
-    let source;
-    if (directory) {
+    let source = selection;
+    if (selection.kind === "directory") {
+      const directory = selection.handle;
       const access = ask ? await directory.requestPermission({ mode: "read" }) : await directory.queryPermission({ mode: "read" });
-      if (access === "granted") source = { name: directory.name, files: await directoryFiles(directory) };
-      else if (ask) throw new Error("Folder access needs permission. Use Choose folder to reconnect it.");
+      if (access !== "granted") throw new Error("Folder access needs permission. Click Refresh files to reconnect, or Choose folder to select another folder.");
+      source = { name: directory.name, files: await directoryFiles(directory) };
     }
-    if (!source) source = manual || await localFiles();
-    const nextCache = new Map(), errors = [];
+    if (selection.kind === "local") source = await localFiles();
+    const switching = selection !== activeSource;
+    const reuseCache = !reset && !switching;
+    const nextCache = new Map(), errors = [], skipped = new Map();
+    const keyOf = (file, index) => selection.kind === "files" ? index : file.name;
     // Bound concurrent parsing so large minute archives do not all occupy memory as raw text.
     for (let i = 0; i < source.files.length; i += 3) {
       const batch = source.files.slice(i, i + 3);
-      await Promise.all(batch.map(async file => {
+      await Promise.all(batch.map(async (file, index) => {
+        const cacheKey = keyOf(file, i + index);
         try {
-          const cached = reset ? null : fileCache.get(file.name);
-          const rows = cached?.version === file.version ? cached.rows : M.parse(await file.read(), file.name);
-          nextCache.set(file.name, { version: file.version, rows });
-          if (!rows.length && (manual || !/\.txt$/i.test(file.name))) {
-            errors.push(file.name + " has no recognized capture rows");
+          const cached = reuseCache ? fileCache.get(cacheKey) : null;
+          const rows = cached && cached.version === file.version ? cached.rows : M.parse(await file.read(), file.name);
+          nextCache.set(cacheKey, { version: file.version, rows });
+          if (!rows.length && (selection.kind === "files" || !/\.txt$/i.test(file.name))) {
+            const date = file.name.split("/").find(part => /^\d{4}-\d{2}-\d{2}$/.test(part));
+            if (date) skipped.set(date, (skipped.get(date) || 0) + 1);
+            else errors.push(file.name + " has no usable capture rows");
           }
         } catch (error) {
-          errors.push(error.message);
+          errors.push(file.name + ": " + error.message);
           // A transient read failure must not remove the last usable version.
-          if (!reset && fileCache.has(file.name)) nextCache.set(file.name, fileCache.get(file.name));
+          if (reuseCache && fileCache.has(cacheKey)) nextCache.set(cacheKey, fileCache.get(cacheKey));
         }
       }));
     }
-    const parsed = M.combine([...nextCache.values()].map(file => file.rows));
-    if (!parsed.length) throw new Error(errors[0] || "No ES captures found. Files need option_type, strike and a capture timestamp.");
-    const followingLatest = !current || current.id === captures.at(-1)?.id;
+    const parsed = M.combine(source.files.map((file, index) => nextCache.get(keyOf(file, index))?.rows || []));
+    const validDates = new Set(parsed.map(item => item.date));
+    const skippedNotice = [...skipped].sort(([a], [b]) => a.localeCompare(b)).map(([date, count]) =>
+      date + " · " + count + " " + (count === 1 ? "file" : "files") + " without usable quotes" +
+      (validDates.has(date) ? "" : " · date skipped"));
+    const issues = [...skippedNotice, ...errors.slice(0, 3)];
+    if (errors.length > 3) issues.push("+" + (errors.length - 3) + " more file errors");
+    if (!parsed.length) throw new Error(issues.join(" | ") || "No usable ES captures found in this folder or file selection.");
+    const followingLatest = current && current.id === seriesCaptures.at(-1)?.id;
     captures = parsed;
     fileCache = nextCache;
-    const newest = (reset || followingLatest) ? captures.at(-1) : captures.find(item => item.id === current?.id) || captures.at(-1);
+    selection.name = source.name;
+    activeSource = selection;
+    if (switching) savedFolder(selection.handle ?? null).catch(() => {});
+    const retained = followingLatest ? captures.filter(item => item.series === current.series).at(-1) : captures.find(item => item.id === current?.id);
+    const newest = reset ? captures.at(-1) : retained || captures.at(-1);
+    if (reset && newest.snapshot) $("sample").value = "all";
     const distinct = new Map(captures.map(item => [item.series, item]));
     const series = [...distinct.values()].reverse();
     populate("series", series.map(item => [item.series,
@@ -132,13 +160,18 @@ async function refresh({ reset = false, ask = false } = {}) {
     updateDates(newest.date, newest.id, reset || newest.id !== current?.id);
     updateLegs(reset);
     $("workspace").hidden = false;
+    $("sourceHelp").textContent = {
+      local: "Source: local server folder. Refresh files checks for new and updated files.",
+      directory: "Source: connected folder. Refresh files checks for new and updated files.",
+      folder: "Source: folder selection. Refresh files opens the picker so you can reselect the folder.",
+      files: "Source: selected exports. Refresh files opens the picker so you can reselect the files."
+    }[selection.kind];
     $("status").textContent = source.name + " · " + captures.length.toLocaleString("en-GB") + " captures · " +
       new Set(captures.map(item => item.date)).size + " dates · " + distinct.size + " option series";
-    notice(errors.length ? errors.slice(0, 3).join(" · ") + (errors.length > 3 ? " · +" + (errors.length - 3) + " more" : "") :
-      manual ? "File selection is a snapshot. Choose folder to pick up new files on refresh, or reselect the files." : "");
+    notice(issues.join(" | "));
     render();
   } catch (error) {
-    $("status").textContent = captures.length ? "Showing the last loaded captures" : "No capture data loaded";
+    $("status").textContent = captures.length ? "Showing the last loaded captures from " + activeSource.name : "No capture data loaded";
     notice(error.message);
   } finally {
     loading = false;
@@ -148,6 +181,19 @@ async function refresh({ reset = false, ask = false } = {}) {
 
 const captureLabel = item => item.clock + " · " + (item.priority === 0 ? "minute archive" : item.priority === 2 ? "hourly" : "file");
 
+function seriesDateRanges() {
+  const ranges = new Map();
+  for (const {series, date} of captures) {
+    const range = ranges.get(series);
+    if (!range) ranges.set(series, {first: date, last: date});
+    else {
+      if (date < range.first) range.first = date;
+      if (date > range.last) range.last = date;
+    }
+  }
+  return ranges;
+}
+
 function updateDates(date, id, resetCompare = true) {
   seriesCaptures = captures.filter(item => item.series === $("series").value);
   const dates = [...new Set(seriesCaptures.map(item => item.date))].reverse();
@@ -155,14 +201,30 @@ function updateDates(date, id, resetCompare = true) {
   const options = seriesCaptures.filter(item => item.date === $("date").value);
   populate("capture", [...options].reverse().map(item => [item.id, captureLabel(item)]), id ?? "", options.at(-1)?.id);
   current = options.find(item => item.id === $("capture").value);
-  const previous = dates.filter(item => item < current.date);
+  const ranges = seriesDateRanges();
+  const choices = [...new Map(captures.map(item => [item.series, item.option])).entries()].map(([id, option]) => {
+    const {first, last} = ranges.get(id);
+    return [id, (first === last ? first : first + " to " + last) + " · " + option];
+  });
+  populate("compareSeries", [["", "Same series"], ...choices.filter(([id]) => id !== current.series)], resetCompare ? "" : undefined, "");
+  updateCompareDates(resetCompare);
+}
+
+function comparisonPool() {
+  const series = $("compareSeries").value || current.series;
+  return captures.filter(item => item.series === series && (series === current.series ? item.time < current.time : item.time <= current.time));
+}
+
+function updateCompareDates(resetCompare) {
+  const previous = [...new Set(comparisonPool().map(item => item.date))].reverse();
+  const preferred = $("compareSeries").value ? previous[0] : previous.find(day => day < current.date) || previous[0];
   populate("priorDate", [["", "No comparison"], ...previous.map(item => [item, item])],
-    resetCompare ? previous[0] || "" : undefined, previous[0] || "");
+    resetCompare ? preferred || "" : undefined, preferred || "");
   updateCompare(resetCompare);
 }
 
 function updateCompare(reset = true) {
-  const options = seriesCaptures.filter(item => item.date === $("priorDate").value);
+  const options = comparisonPool().filter(item => item.date === $("priorDate").value);
   const sameTime = options.find(item => item.clock === current.clock);
   populate("priorCapture", [...options].reverse().map(item => [item.id, captureLabel(item)]),
     reset ? "" : undefined, (sameTime || options.at(-1))?.id);
@@ -325,6 +387,9 @@ function deepEnough(candidate) {
 }
 
 function updateLegs(resetAnchor = false) {
+  const fly = ["fly", "deep"].includes($("kind").value);
+  if (fly) $("match").value = "strike";
+  $("match").disabled = fly;
   const kind = $("kind").value, mixed = ["rr", "strangle"].includes(kind), built = kind !== "custom";
   const side = mixed ? "CALL" : $("side").value;
   $("sideField").hidden = !built || mixed;
@@ -467,9 +532,10 @@ function historical() {
   if (allowOverlay && ["put", "both"].includes(overlay)) series.push({ name: putLabel, key: "put", color: hues[3] });
   const lines = series.map(line => ({ ...line, data: rows.map(row => ({ x: row.item.time, y: row[line.key], label: labelFor(row.item) + " · " + line.name })) }));
   const showTime = $("sample").value === "all";
-  const timeFormat = new Intl.DateTimeFormat("en-GB", { timeZone: "America/Chicago", month: "short", day: "numeric" });
+  const timeZone = current.snapshot ? "UTC" : "America/Chicago";
+  const timeFormat = new Intl.DateTimeFormat("en-GB", { timeZone, month: "short", day: "numeric" });
   const oneDate = rows[0]?.item.date === rows.at(-1)?.item.date;
-  const clockFormat = new Intl.DateTimeFormat("en-GB", { timeZone: "America/Chicago", hour: "2-digit", minute: "2-digit" });
+  const clockFormat = new Intl.DateTimeFormat("en-GB", { timeZone, hour: "2-digit", minute: "2-digit" });
   plot("historyChart", lines, { xFormat: x => (showTime && oneDate ? clockFormat : timeFormat).format(x),
     yFormat: value => fmt(value, precision(metric)), markers: compare ? [{ x: compare.time, color: hues[1] }] : [] });
   legend("historyLegend", [...lines, ...(compare ? [{ color: hues[1], name: "Compare · " + labelFor(compare) }] : [])]);
@@ -496,8 +562,13 @@ function render() {
   const offset = current.stamp.match(/([+-]\d\d:\d\d|Z)$/)?.[0];
   const a = [labelFor(current) + (offset ? " UTC" + offset.replace("Z", "+00:00") : ""), current.option, current.futures,
     "Forward " + fmt(current.forward), current.expiry ? "Expiry " + current.expiry : "Exact expiry unavailable", current.rows.size + " quotes"].filter(Boolean);
-  if (compare) a.push("Compare " + labelFor(compare) + " · Forward " + fmt(compare.forward));
+  if (current.snapshot) a[a.findIndex(label => label.startsWith("Forward "))] = "Futures last " + fmt(current.forward);
+  if (compare) a.push("Compare " + compare.option + " · " + labelFor(compare) + (compare.snapshot ? " · Futures last " : " · Forward ") + fmt(compare.forward));
   $("context").textContent = a.join(" · ");
+  const earlierSeries = !seriesCaptures.some(item => item.date < current.date) &&
+    captures.some(item => item.date < current.date && item.series !== current.series);
+  $("comparisonHelp").textContent = earlierSeries
+    ? "Earlier dates are available under a different contract. Select it in Compare DTE / series." : "";
   if (view === "market" || view === "both") market();
   if (view === "structures" || view === "both") structures();
   if (view === "history" || view === "both") historical();
@@ -523,6 +594,7 @@ $("series").addEventListener("change", () => { updateDates(""); changeCapture();
 $("date").addEventListener("change", () => { updateDates($("date").value); changeCapture(); });
 $("capture").addEventListener("change", () => { updateDates($("date").value, $("capture").value); changeCapture(); });
 $("priorDate").addEventListener("change", () => { updateCompare(); render(); });
+$("compareSeries").addEventListener("change", () => { updateCompareDates(true); render(); });
 $("priorCapture").addEventListener("change", () => { updateCompare(false); render(); });
 for (const id of ["wingDelta", "axis", "chainSide", "match", "sort", "sample", "metric", "secondary"]) $(id).addEventListener("change", render);
 for (const id of ["kind", "side", "strike", "other", "width", "right", "deep"]) $(id).addEventListener("change", () => {
@@ -561,24 +633,27 @@ $("open").addEventListener("click", async () => {
   if (loading) return;
   if (!window.showDirectoryPicker) { $("folder").click(); return; }
   try {
-    directory = await window.showDirectoryPicker({ mode: "read", id: "es-capture-folder" });
-    manual = null;
-    savedFolder(directory).catch(() => {});
-    await refresh({ reset: true });
+    const handle = await window.showDirectoryPicker({ mode: "read", id: "es-capture-folder" });
+    await refresh({ selection: { kind: "directory", handle, name: handle.name }, reset: true });
   } catch (error) {
-    if (error.name !== "AbortError") notice(error.message);
+    if (error.name === "SecurityError" || error.name === "NotAllowedError") $("folder").click();
+    else if (error.name !== "AbortError") notice(error.message);
   }
 });
 for (const id of ["files", "folder"]) $(id).addEventListener("change", event => {
   const files = event.target.files;
   if (!files.length) return;
-  directory = null;
-  savedFolder(null).catch(() => {});
-  manual = { name: id === "folder" ? files[0].webkitRelativePath.split("/")[0] : "Selected files", files: entriesFromFiles(files, id === "folder") };
+  const selection = { kind: id, name: id === "folder" ? files[0].webkitRelativePath.split("/")[0] : "Selected files", files: entriesFromFiles(files, id === "folder") };
   event.target.value = "";
-  refresh({ reset: true });
+  refresh({ selection, reset: true });
 });
-$("refresh").addEventListener("click", () => refresh({ ask: Boolean(directory) }));
+$("refresh").addEventListener("click", () => {
+  if (activeSource.kind === "folder" || activeSource.kind === "files") {
+    $(activeSource.kind).click();
+    return;
+  }
+  refresh({ ask: activeSource.kind === "directory" });
+});
 let resizeFrame;
 window.addEventListener("resize", () => {
   cancelAnimationFrame(resizeFrame);
@@ -586,6 +661,6 @@ window.addEventListener("resize", () => {
 });
 
 savedFolder().then(handle => {
-  directory = handle || null;
+  if (handle) activeSource = { kind: "directory", handle, name: handle.name };
   return refresh({ reset: true });
 }).catch(error => notice(error.message));

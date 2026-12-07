@@ -14,7 +14,7 @@
   </header>
   <main class="shell">
     <section class="heading">
-      <div><h1>ES Options Desk</h1><p id="status" role="status">Looking for ES capture files…</p></div>
+      <div><h1>ES Options Desk</h1><p id="status" role="status">Looking for ES capture files…</p><p class="context" id="sourceHelp"></p></div>
       <div class="actions">
         <button id="open">Choose folder</button>
         <button id="refresh" class="primary">Refresh files</button>
@@ -26,14 +26,16 @@
     <p id="notice" class="notice" hidden></p>
     <div id="workspace" hidden>
       <section class="panel controls" aria-label="Capture selection">
-        <label>Option series<select id="series"></select></label>
+        <label>DTE / option series<select id="series"></select></label>
         <label>Current date<select id="date"></select></label>
         <label>Current capture<select id="capture"></select></label>
+        <label>Compare DTE / series<select id="compareSeries"></select></label>
         <label>Compare date<select id="priorDate"></select></label>
         <label>Compare capture<select id="priorCapture"></select></label>
         <label>Wing delta<select id="wingDelta"><option value=".1">10Δ</option><option value=".15">15Δ</option><option value=".25" selected>25Δ</option><option value=".35">35Δ</option></select></label>
       </section>
       <p class="context" id="context"></p>
+      <p class="context" id="comparisonHelp"></p>
       <nav class="tabs" aria-label="Desk views">
         <button data-view="market" aria-pressed="true">Smile &amp; Chain</button>
         <button data-view="structures" aria-pressed="false">Structures</button>

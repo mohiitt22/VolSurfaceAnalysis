@@ -17,6 +17,14 @@ relative value**, not minimum surface RMSE.
 
 ### ES Options Desk
 
+The local desk discovers
+timestamped snapshots in `<DTE>/<YYYY-MM-DD>/YY-MM-DD HH-MM.csv`. Capture
+times follow the filenames. The futures last price supplies the reference for
+log moneyness. Select a DTE and contract for history, or a second DTE for a
+snapshot comparison. Fly history uses the package price at fixed strikes for
+each capture. A missing two-sided quote on any required leg leaves the midpoint
+unavailable for that capture.
+
 Open **ES Options Desk** from the VolSurface navigation. To start a local copy
 with an automatically refreshed capture folder, run this from the repository root:
 
@@ -26,10 +34,18 @@ python tools/es_chain_desk.py "C:\path\to\ES Data" --port 8777
 
 Open [the local desk](http://127.0.0.1:8777/es-chain/). Point the server at the
 logger root to include its `hour` and `minute` archives, or at a folder of
-CSV, TSV or tab-delimited text exports. **Refresh files** rereads the folder.
-The browser can also read a folder directly with **Choose folder** on supported
-browsers. **Open files** loads a one-time selection. The local server binds to
-loopback and the desk reads capture data locally.
+CSV, TSV or tab-delimited text exports. **Refresh files** rescans that folder.
+On GitHub Pages, **Choose folder** connects the browser to a folder. Browsers
+that provide only a one-time folder picker ask you to reselect the folder on
+refresh. **Open files** loads only the chosen exports and refresh opens the file
+picker again. The local server binds to loopback and the desk reads capture data
+locally.
+
+The desk scans capture files directly in the selected folder and in its
+`hour/` and `minute/` subfolders. The capture timestamps inside the files
+determine which dates and times appear. Missing dates are skipped. When the
+same series and timestamp exist in both archives, the hourly capture takes
+precedence.
 
 The desk compares captures within the same option series, futures contract and
 expiry, when supplied. It defaults to the previous available date at the same

@@ -2,12 +2,15 @@
 
 import argparse
 import json
+import re
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 DOCS = Path(__file__).resolve().parents[1] / "docs"
 EXTENSIONS = {".csv", ".tsv", ".txt"}
+BUCKET = re.compile(r"\d+\s*DTE", re.I)
+DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
 def is_capture(path):
@@ -18,18 +21,26 @@ def is_capture(path):
             header = stream.readline(8192).lower()
     except FileNotFoundError:
         return False
-    return all(field in header for field in (b"strike", b"option_type")) and any(
+    return header.lstrip(b"\xef\xbb\xbf").startswith(b"underlying future") or all(field in header for field in (b"strike", b"option_type")) and any(
         field in header for field in (b"scheduled_at", b"captured_at")
     )
 
 
+def dated_export(path):
+    return bool(DAY.fullmatch(path.parent.name) and path.suffix.lower() in EXTENSIONS and path.is_file())
+
+
 def capture_files(root):
     subfolders = [root / name for name in ("hour", "minute") if (root / name).is_dir()]
+    buckets = [p for p in root.iterdir() if BUCKET.fullmatch(p.name) and p.is_dir()]
+    if BUCKET.fullmatch(root.name):
+        buckets.append(root)
+    subfolders.extend(p for bucket in buckets for p in bucket.iterdir() if DAY.fullmatch(p.name) and p.is_dir())
     return {
         path.relative_to(root).as_posix(): path
         for folder in [root, *subfolders]
         for path in sorted(folder.iterdir())
-        if path.resolve().is_relative_to(root) and is_capture(path)
+        if path.resolve().is_relative_to(root) and (dated_export(path) or is_capture(path))
     }
 
 
@@ -51,8 +62,8 @@ def handler_for(root):
             if request.path not in ("/_chain/catalog", "/_chain/file"):
                 return super().do_GET()
             try:
-                files = capture_files(root)
                 if request.path == "/_chain/catalog":
+                    files = capture_files(root)
                     entries = []
                     for name, path in files.items():
                         try:
@@ -63,8 +74,8 @@ def handler_for(root):
                     data = json.dumps({"source": root.name, "files": entries}).encode()
                     return self.send_payload(data, "application/json")
                 name = parse_qs(request.query).get("name", [""])[0]
-                path = files.get(name)
-                if path is None:
+                path = (root / name).resolve()
+                if not path.is_relative_to(root) or not (dated_export(path) or is_capture(path)):
                     return self.send_error(404, "Capture file not found")
                 return self.send_payload(path.read_bytes(), "text/plain; charset=utf-8")
             except OSError as exc:
@@ -76,7 +87,7 @@ def handler_for(root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("folder", type=Path, help="ES Data root, hour folder or capture folder")
+    parser.add_argument("folder", type=Path, help="ES Data root or capture folder")
     parser.add_argument("--port", default=8777, type=int)
     args = parser.parse_args()
     root = args.folder.resolve()

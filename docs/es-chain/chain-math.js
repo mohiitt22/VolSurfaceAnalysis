@@ -25,9 +25,37 @@
     return rows;
   }
 
+  function snapshotRows(table, name) {
+    const file = name.match(/(?:^|\/)(\d{2}|\d{4})-(\d\d)-(\d\d)[ T_](\d\d)[-:](\d\d)(?:[-:](\d\d))?\.[^.]+$/);
+    if (!file) throw new Error("Snapshot filename needs a date and time, for example 26-12-04 13-30.csv");
+    const [, year, month, day, hour, minute, second = "00"] = file;
+    const stamp = (year.length === 2 ? "20" : "") + year + "-" + month + "-" + day + "T" + hour + ":" + minute + ":" + second;
+    const bucket = name.split("/").find(part => /^\d+\s*DTE$/i.test(part)) || "";
+    const [future, last, header, ...rows] = table;
+    const names = header.map(label => label.trim().toLowerCase());
+    const starts = names.flatMap((label, i) => label === "product" ? [i] : []);
+    if (starts.length !== 2) throw new Error("Expected call and put column groups");
+    const mapping = {option_type:"type", strike:"strike", bid:"bidprice", ask:"offerprice", bid_size:"bidquantity",
+      ask_size:"offerquantity", theo:"theoretical", iv:"volatility", last:"lasttradeprice", volume:"volume",
+      open_interest:"openinterest", delta:"delta", gamma:"gamma", vega:"vega", theta:"theta"};
+    const output = [["scheduled_at","option_contract","futures_contract","forward","snapshot", ...Object.keys(mapping)]];
+    for (const [group, start] of starts.entries()) {
+      const headers = names.slice(start, starts[group + 1]);
+      const indexes = Object.values(mapping).map(label => headers.indexOf(label));
+      for (const row of rows) {
+        const values = indexes.map(i => i < 0 ? "" : row[start + i] || "");
+        if (!values.slice(2).some(value => number(value) !== null)) continue;
+        const option = [bucket, row[start]].filter(Boolean).join(" · ");
+        output.push([stamp, option, future[1], last[1], "1", ...values]);
+      }
+    }
+    return output;
+  }
+
   function parse(text, name) {
     const firstLine = text.split("\n", 1)[0];
-    const [header, ...rows] = records(text.replace(/^\uFEFF/, ""), firstLine.includes("\t") ? "\t" : ",");
+    const table = records(text.replace(/^\uFEFF/, ""), firstLine.includes("\t") ? "\t" : ",");
+    const [header, ...rows] = /^underlying future$/i.test(table[0]?.[0]?.trim()) ? snapshotRows(table, name) : table;
     const columns = new Map((header || []).map((field, index) => [field.trim().toLowerCase(), index]));
     const groups = new Map();
     if (!["option_type", "strike"].every(field => columns.has(field))) return [];
@@ -35,7 +63,8 @@
       const get = field => row[columns.get(field)]?.trim() || "";
       const side = get("option_type").toUpperCase();
       const stamp = get("scheduled_at") || get("captured_at");
-      const time = Date.parse(stamp);
+      const snapshot = get("snapshot") === "1";
+      const time = Date.parse(snapshot ? stamp + "Z" : stamp);
       const strike = number(get("strike"));
       if (!["PUT", "CALL"].includes(side) || !(strike > 0) || !finite(time)) continue;
       const expiry = get("expiry");
@@ -44,7 +73,7 @@
       const series = JSON.stringify([option, futures, expiry]);
       const id = series + "@" + time;
       if (!groups.has(id)) {
-        groups.set(id, { id, series, option, expiry, futures, stamp, time,
+        groups.set(id, { id, series, option, expiry, futures, stamp, time, snapshot,
           date: get("trading_date") || stamp.slice(0, 10), clock: stamp.slice(11, 16),
           forward: null, atm: null, name, priority: name.startsWith("hour/") ? 2 : name.startsWith("minute/") ? 0 : 1,
           rows: new Map() });
