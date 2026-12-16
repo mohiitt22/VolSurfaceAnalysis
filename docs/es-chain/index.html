@@ -14,16 +14,16 @@
   </header>
   <main class="shell">
     <section class="heading">
-      <div><h1>ES Options Desk</h1><p id="status" role="status">Looking for ES capture files…</p><p class="context" id="sourceHelp"></p></div>
+      <div><h1>ES Options Desk</h1><p id="status" role="status">Looking for ES capture files…</p><p class="context" id="sourceHelp"></p><p class="context" id="liveStatus" role="status" hidden></p></div>
       <div class="actions">
         <button id="open">Choose folder</button>
         <button id="refresh" class="primary">Refresh files</button>
+        <button id="liveToggle" aria-pressed="false" hidden>Start Live</button>
         <input type="file" id="folder" webkitdirectory multiple hidden>
         <label class="file-link" for="files">Open files</label>
         <input type="file" id="files" accept=".csv,.tsv,.txt" multiple>
       </div>
     </section>
-    <p id="notice" class="notice" hidden></p>
     <div id="workspace" hidden>
       <section class="panel controls" aria-label="Capture selection">
         <label>DTE / option series<select id="series"></select></label>
@@ -32,7 +32,7 @@
         <label>Compare DTE / series<select id="compareSeries"></select></label>
         <label>Compare date<select id="priorDate"></select></label>
         <label>Compare capture<select id="priorCapture"></select></label>
-        <label>Wing delta<select id="wingDelta"><option value=".1">10Δ</option><option value=".15">15Δ</option><option value=".25" selected>25Δ</option><option value=".35">35Δ</option></select></label>
+        <label>Wing delta<select id="wingDelta"><option value=".05">5Δ</option><option value=".1">10Δ</option><option value=".15">15Δ</option><option value=".25" selected>25Δ</option><option value=".35">35Δ</option></select></label>
       </section>
       <p class="context" id="context"></p>
       <p class="context" id="comparisonHelp"></p>
@@ -47,8 +47,9 @@
           <div id="metrics" class="cards"></div>
           <article class="panel chart-panel">
             <div class="section-head"><div><h2>Volatility smile</h2><p>RR = put IV − call IV. Curvature = average wing IV − ATM IV.</p></div>
-              <label>Horizontal axis<select id="axis"><option value="moneyness">Log moneyness (%)</option><option value="strike">Strike</option><option value="delta">Signed delta (%)</option></select></label>
+              <label>Horizontal axis<select id="axis"><option value="atm">ATM-relative strike</option><option value="strike">Strike</option><option value="delta">Signed delta</option><option value="moneyness">Log moneyness (%)</option></select></label>
             </div>
+            <p class="context" id="smileRange"></p>
             <div class="chart"><canvas id="smileChart" aria-label="Implied volatility by strike, delta or moneyness" role="img"></canvas></div>
             <div id="smileLegend" class="legend"></div>
           </article>
@@ -111,6 +112,7 @@
       </div>
       <footer>Premiums in index points. IV and smile differences use vol points where indicated. Greeks use the source’s units. Multi-leg bid and ask are computed from individual leg quotes.</footer>
     </div>
+    <p id="notice" class="notice" hidden></p>
   </main>
 </body>
 </html>

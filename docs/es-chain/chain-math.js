@@ -37,7 +37,7 @@
     if (starts.length !== 2) throw new Error("Expected call and put column groups");
     const mapping = {option_type:"type", strike:"strike", bid:"bidprice", ask:"offerprice", bid_size:"bidquantity",
       ask_size:"offerquantity", theo:"theoretical", iv:"volatility", last:"lasttradeprice", volume:"volume",
-      open_interest:"openinterest", delta:"delta", gamma:"gamma", vega:"vega", theta:"theta"};
+      open_interest:"openinterest", delta:"delta", gamma:"gamma", vega:"vega", theta:"theta", source_option_contract:"contract code"};
     const output = [["scheduled_at","option_contract","futures_contract","forward","snapshot", ...Object.keys(mapping)]];
     for (const [group, start] of starts.entries()) {
       const headers = names.slice(start, starts[group + 1]);
@@ -74,11 +74,13 @@
       const id = series + "@" + time;
       if (!groups.has(id)) {
         groups.set(id, { id, series, option, expiry, futures, stamp, time, snapshot,
+          referenceKind: get("reference_kind"), contractCode: "",
           date: get("trading_date") || stamp.slice(0, 10), clock: stamp.slice(11, 16),
           forward: null, atm: null, name, priority: name.startsWith("hour/") ? 2 : name.startsWith("minute/") ? 0 : 1,
           rows: new Map() });
       }
       const capture = groups.get(id);
+      capture.contractCode ||= get("source_option_contract").match(/XCME:O:[^:]+:\d{6}(?=:[CP]:)/i)?.[0] || "";
       capture.forward ??= number(get("forward"));
       capture.atm ??= number(get("atm_iv"));
       const quote = Object.fromEntries(fields.map(field => [field, number(get(field))]));
@@ -120,12 +122,40 @@
     return null;
   }
 
+  function wingRows(capture, side) {
+    return capture.sides[side].filter(row => row.iv > 0 &&
+      (!(capture.forward > 0) || (side === "PUT" ? row.strike <= capture.forward : row.strike >= capture.forward)));
+  }
+
+  function deltaIv(capture, side, target) {
+    const sign = side === "PUT" ? -1 : 1;
+    return interpolate(wingRows(capture, side), target, row =>
+      row.delta * sign > 0 && row.delta * sign <= 1 ? row.delta * sign : null);
+  }
+
+  function smilePoints(capture, side, axis) {
+    if (axis === "delta") {
+      return Array.from({ length: 10 }, (_, i) => {
+        const delta = (i + 1) * 5;
+        return { x: side === "PUT" ? -delta : delta, iv: deltaIv(capture, side, delta / 100) };
+      }).sort((a, b) => a.x - b.x);
+    }
+    if (!(capture.forward > 0)) return [];
+    const atmStrike = Math.round(capture.forward / 50) * 50;
+    return wingRows(capture, side).filter(row => {
+      const offset = row.strike - atmStrike;
+      return Math.abs(offset) <= 800 && offset % 50 === 0;
+    }).map(row => ({
+      x: axis === "atm" ? row.strike - atmStrike : axis === "strike" ? row.strike : 100 * Math.log(row.strike / capture.forward),
+      iv: row.iv, strike: row.strike
+    }));
+  }
+
   function smile(capture, target) {
     if (!capture) return {};
     const { CALL, PUT } = capture.sides;
-    const absDelta = row => finite(row.delta) ? Math.abs(row.delta) : null;
-    const call = interpolate(CALL, target, absDelta);
-    const put = interpolate(PUT, target, absDelta);
+    const call = deltaIv(capture, "CALL", target);
+    const put = deltaIv(capture, "PUT", target);
     const atm = capture.atm ?? interpolate([...CALL, ...PUT], 0, row => row.moneyness);
     return { atm, call, put,
       rr: finite(call) && finite(put) ? put - call : null,
@@ -183,7 +213,7 @@
   }
 
   function history(captures, base, mode) {
-    const eligible = captures.filter(capture => capture.time <= base.time);
+    const eligible = captures.filter(capture => capture.time < base.time || capture.id === base.id);
     if (mode === "all") return eligible;
     const daily = new Map();
     for (const capture of eligible) {
@@ -203,5 +233,5 @@
     return [leg(strike - first, 1), leg(strike, -2), leg(strike + second, 1)];
   }
 
-  root.ChainMath = { combine, greeks, history, key, parse, price, remap, smile, stat, structure };
+  root.ChainMath = { combine, greeks, history, key, parse, price, remap, smile, smilePoints, stat, structure };
 })(globalThis);

@@ -5,7 +5,10 @@ import json
 import re
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Lock
 from urllib.parse import parse_qs, urlsplit
+
+from es_chain_excel import read_live
 
 DOCS = Path(__file__).resolve().parents[1] / "docs"
 EXTENSIONS = {".csv", ".tsv", ".txt"}
@@ -44,7 +47,9 @@ def capture_files(root):
     }
 
 
-def handler_for(root):
+def handler_for(root, live_workbook, live_sheets):
+    live_lock = Lock()
+
     class Handler(SimpleHTTPRequestHandler):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, directory=str(DOCS), **kwargs)
@@ -59,6 +64,20 @@ def handler_for(root):
 
         def do_GET(self):
             request = urlsplit(self.path)
+            if request.path == "/_chain/live":
+                if self.headers.get("X-ES-Live") != "1":
+                    return self.send_error(403)
+                if not live_workbook:
+                    return self.send_payload(json.dumps({"ok": False, "error": "Start the local server with --live-workbook and the workbook title."}).encode(), "application/json")
+                if not live_lock.acquire(blocking=False):
+                    return self.send_error(409, "Excel read already in progress")
+                try:
+                    data = {"ok": True, **read_live(live_workbook, live_sheets)}
+                except Exception as exc:
+                    data = {"ok": False, "error": str(exc)}
+                finally:
+                    live_lock.release()
+                return self.send_payload(json.dumps(data).encode(), "application/json")
             if request.path not in ("/_chain/catalog", "/_chain/file"):
                 return super().do_GET()
             try:
@@ -89,11 +108,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path, help="ES Data root or capture folder")
     parser.add_argument("--port", default=8777, type=int)
+    parser.add_argument("--live-workbook", help="Title of the open Excel workbook")
+    parser.add_argument("--live-sheet", action="append", default=[], metavar="DTE=SHEET")
     args = parser.parse_args()
     root = args.folder.resolve()
     if not root.is_dir():
         parser.error(f"Folder does not exist: {root}")
-    with ThreadingHTTPServer(("127.0.0.1", args.port), handler_for(root)) as server:
+    live_sheets = {}
+    for entry in args.live_sheet:
+        bucket, sep, sheet = entry.partition("=")
+        if not sep or not BUCKET.fullmatch(bucket) or not sheet:
+            parser.error("--live-sheet must look like 60DTE=Sheet Name")
+        live_sheets[bucket.replace(" ", "").upper()] = sheet
+    with ThreadingHTTPServer(("127.0.0.1", args.port), handler_for(root, args.live_workbook, live_sheets)) as server:
         print(f"ES Options Desk: http://127.0.0.1:{server.server_port}/es-chain/", flush=True)
         server.serve_forever()
 

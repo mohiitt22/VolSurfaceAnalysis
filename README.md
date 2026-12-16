@@ -25,6 +25,19 @@ snapshot comparison. Fly history uses the package price at fixed strikes for
 each capture. A missing two-sided quote on any required leg leaves the midpoint
 unavailable for that capture.
 
+On Windows, the local desk can read the current values of an open Microsoft
+Excel workbook through `pywin32`. Start the server with a Python environment
+that has `pywin32`, keep Excel and its CME Direct connection open, and click
+**Start Live**. Set the open workbook title at startup with `--live-workbook "Workbook title"`.
+Chain sheets such as **60D Chain** and sheets named with a DTE such as **60DTE**
+are detected automatically. Use repeated `--live-sheet "60DTE=Sheet name"`
+arguments to specify other sheet names. The bridge reads the workbook’s
+shared-strike chain layout and also supports the archive-style chain layout.
+
+Live mode reads Excel approximately every 15 seconds and holds the latest
+snapshot in browser memory. Select a saved capture for comparison. The time
+shown is the Excel read time in UTC. **Stop Live** returns to saved snapshots.
+
 Open **ES Options Desk** from the VolSurface navigation. To start a local copy
 with an automatically refreshed capture folder, run this from the repository root:
 

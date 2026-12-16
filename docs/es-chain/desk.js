@@ -13,8 +13,14 @@ const greeks = M.greeks;
 const smileFields = ["atm", "rr", "bf", "putSkew", "callSkew"];
 const hues = ["#70e3c1", "#8abaff", "#ffbf7b", "#e4a6fb"];
 const filePattern = /\.(csv|tsv|txt)$/i;
+const dteBucket = item => item.snapshot ? item.option.match(/^\d+\s*DTE(?= · )/i)?.[0].replace(/\s/g, "").toUpperCase() : undefined;
+const groupKey = item => dteBucket(item) || item.series;
+const sameContract = (a, b) => a.contractCode && b.contractCode ? a.contractCode === b.contractCode : a.series === b.series;
+const referenceLabel = item => item.snapshot && item.referenceKind !== "forward" ? "Futures last " : "Forward ";
 let captures = [], seriesCaptures = [], current, compare, legs = [], custom = [];
 let view = "market", activeSource = { kind: "local" }, loading = false, fileCache = new Map(), historyRows = [];
+let archiveCaptures = [], liveCaptures = [], liveRun = null;
+const localDesk = ["127.0.0.1", "localhost", "[::1]"].includes(location.hostname);
 
 function populate(id, entries, desired, fallback) {
   const element = $(id);
@@ -96,11 +102,11 @@ function savedFolder(handle) {
   });
 }
 
-async function refresh({ selection = activeSource, reset = false, ask = false } = {}) {
+async function refresh({ selection = activeSource, reset = false, ask = false, background = false } = {}) {
   if (loading) return;
   loading = true;
   for (const id of ["refresh", "open", "files"]) $(id).disabled = true;
-  $("status").textContent = "Reading capture files…";
+  if (!background) $("status").textContent = "Reading capture files…";
   try {
     let source = selection;
     if (selection.kind === "directory") {
@@ -143,21 +149,19 @@ async function refresh({ selection = activeSource, reset = false, ask = false } 
     const issues = [...skippedNotice, ...errors.slice(0, 3)];
     if (errors.length > 3) issues.push("+" + (errors.length - 3) + " more file errors");
     if (!parsed.length) throw new Error(issues.join(" | ") || "No usable ES captures found in this folder or file selection.");
-    const followingLatest = current && current.id === seriesCaptures.at(-1)?.id;
-    captures = parsed;
+    const previousLatest = current?.live ? comparisonPool().findLast(item => !item.live) : null;
+    archiveCaptures = parsed;
+    captures = M.combine([archiveCaptures, liveCaptures]);
     fileCache = nextCache;
     selection.name = source.name;
     activeSource = selection;
     if (switching) savedFolder(selection.handle ?? null).catch(() => {});
-    const retained = followingLatest ? captures.filter(item => item.series === current.series).at(-1) : captures.find(item => item.id === current?.id);
+    const retained = captures.find(item => item.id === current?.id);
     const newest = reset ? captures.at(-1) : retained || captures.at(-1);
     if (reset && newest.snapshot) $("sample").value = "all";
-    const distinct = new Map(captures.map(item => [item.series, item]));
-    const series = [...distinct.values()].reverse();
-    populate("series", series.map(item => [item.series,
-      series.some(other => other !== item && other.option === item.option)
-        ? [item.option, item.futures, item.expiry].filter(Boolean).join(" · ") : item.option]), newest.series);
-    updateDates(newest.date, newest.id, reset || newest.id !== current?.id);
+    populate("series", groupChoices(), groupKey(newest));
+    const latest = newest.live && current?.live ? comparisonPool().findLast(item => !item.live) : null;
+    updateDates(newest.date, newest.id, reset || newest.id !== current?.id, Boolean(latest && latest.id !== previousLatest?.id));
     updateLegs(reset);
     $("workspace").hidden = false;
     $("sourceHelp").textContent = {
@@ -167,7 +171,7 @@ async function refresh({ selection = activeSource, reset = false, ask = false } 
       files: "Source: selected exports. Refresh files opens the picker so you can reselect the files."
     }[selection.kind];
     $("status").textContent = source.name + " · " + captures.length.toLocaleString("en-GB") + " captures · " +
-      new Set(captures.map(item => item.date)).size + " dates · " + distinct.size + " option series";
+      new Set(captures.map(item => item.date)).size + " dates · " + groupChoices().length + " DTE / series groups";
     notice(issues.join(" | "));
     render();
   } catch (error) {
@@ -179,55 +183,126 @@ async function refresh({ selection = activeSource, reset = false, ask = false } 
   }
 }
 
-const captureLabel = item => item.clock + " · " + (item.priority === 0 ? "minute archive" : item.priority === 2 ? "hourly" : "file");
+const captureLabel = item => item.live ? item.stamp.slice(11, 19) + " UTC · Live Excel" :
+  item.clock + " · " + (item.priority === 0 ? "minute archive" : item.priority === 2 ? "hourly" : "file");
 
-function seriesDateRanges() {
-  const ranges = new Map();
-  for (const {series, date} of captures) {
-    const range = ranges.get(series);
-    if (!range) ranges.set(series, {first: date, last: date});
-    else {
-      if (date < range.first) range.first = date;
-      if (date > range.last) range.last = date;
-    }
-  }
-  return ranges;
+function groupChoices() {
+  const groups = [...new Map(captures.map(item => [groupKey(item), item])).values()].reverse();
+  return groups.map(item => [groupKey(item), dteBucket(item) ||
+    (groups.some(other => other !== item && other.option === item.option)
+      ? [item.option, item.futures, item.expiry].filter(Boolean).join(" · ") : item.option)]);
 }
 
-function updateDates(date, id, resetCompare = true) {
-  seriesCaptures = captures.filter(item => item.series === $("series").value);
+function showLiveCaptures(preferLive) {
+  captures = M.combine([archiveCaptures, liveCaptures]);
+  if (!captures.length) {
+    if (current?.live) current = null;
+    $("workspace").hidden = true;
+    return;
+  }
+  const group = current && groupKey(current);
+  const latestLive = liveCaptures.findLast(item => groupKey(item) === group) || (!current && liveCaptures.at(-1));
+  const selected = (preferLive && latestLive) || captures.find(item => item.id === current?.id) ||
+    captures.findLast(item => groupKey(item) === group) || captures.at(-1);
+  populate("series", groupChoices(), groupKey(selected));
+  const enteringLive = selected.live && !current?.live;
+  updateDates(selected.date, selected.id, !current, enteringLive);
+  updateLegs(false);
+  $("workspace").hidden = false;
+  render();
+}
+
+function liveMessage(message) {
+  $("liveStatus").hidden = false;
+  $("liveStatus").textContent = message;
+}
+
+async function pollLive(run) {
+  try {
+    const response = await fetch(new URL("../_chain/live", location.href), {
+      cache: "no-store", headers: { "X-ES-Live": "1" }, signal: run.controller.signal
+    });
+    if (!response.ok) throw new Error("Live Excel endpoint unavailable. Check the local desk server.");
+    const data = await response.json();
+    if (!data.ok) throw new Error(data.error);
+    const snapshots = data.files.flatMap(file => M.parse(file.text, file.name).map(item => ({
+      ...item, id: item.id + "@live", priority: 3, live: true
+    })));
+    if (!snapshots.length) throw new Error("Excel returned no usable option quotes.");
+    if (liveRun !== run) return;
+    const follow = !current || current.live;
+    liveCaptures = snapshots;
+    showLiveCaptures(follow);
+    if (current?.live && ["local", "directory"].includes(activeSource.kind) && !loading &&
+        Date.now() - (run.archiveCheck || 0) >= 60_000) {
+      run.archiveCheck = Date.now();
+      await refresh({ background: true });
+    }
+    if (liveRun !== run) return;
+    const buckets = [...new Set(snapshots.map(dteBucket).filter(Boolean))].join(", ");
+    liveMessage("Excel read " + data.readAt.slice(11, 19) + " UTC · " + buckets +
+      (data.notes.length ? " · " + data.notes.join(" | ") : ""));
+  } catch (error) {
+    if (liveRun === run) liveMessage("Live Excel: " + error.message +
+      (liveCaptures.length ? " Showing the last successful read." : ""));
+  } finally {
+    if (liveRun === run) run.timer = setTimeout(() => pollLive(run), 15_000);
+  }
+}
+
+$("liveToggle").hidden = !localDesk;
+$("liveToggle").addEventListener("click", () => {
+  if (liveRun) {
+    clearTimeout(liveRun.timer);
+    liveRun.controller.abort();
+    liveRun = null;
+    liveCaptures = [];
+    showLiveCaptures(false);
+    $("liveToggle").textContent = "Start Live";
+    $("liveToggle").setAttribute("aria-pressed", "false");
+    liveMessage("Live Excel stopped.");
+    return;
+  }
+  liveRun = { controller: new AbortController() };
+  $("liveToggle").textContent = "Stop Live";
+  $("liveToggle").setAttribute("aria-pressed", "true");
+  liveMessage("Reading Excel…");
+  pollLive(liveRun);
+});
+
+function updateDates(date, id, resetCompare = true, followSaved = false) {
+  seriesCaptures = captures.filter(item => groupKey(item) === $("series").value);
   const dates = [...new Set(seriesCaptures.map(item => item.date))].reverse();
   populate("date", dates.map(item => [item, item]), date, dates[0]);
   const options = seriesCaptures.filter(item => item.date === $("date").value);
   populate("capture", [...options].reverse().map(item => [item.id, captureLabel(item)]), id ?? "", options.at(-1)?.id);
   current = options.find(item => item.id === $("capture").value);
-  const ranges = seriesDateRanges();
-  const choices = [...new Map(captures.map(item => [item.series, item.option])).entries()].map(([id, option]) => {
-    const {first, last} = ranges.get(id);
-    return [id, (first === last ? first : first + " to " + last) + " · " + option];
-  });
-  populate("compareSeries", [["", "Same series"], ...choices.filter(([id]) => id !== current.series)], resetCompare ? "" : undefined, "");
-  updateCompareDates(resetCompare);
+  const choices = groupChoices().filter(([id]) => id !== groupKey(current));
+  populate("compareSeries", [["", dteBucket(current) ? "Same DTE" : "Same series"], ...choices], resetCompare ? "" : undefined, "");
+  updateCompareDates(resetCompare, followSaved);
 }
 
 function comparisonPool() {
-  const series = $("compareSeries").value || current.series;
-  return captures.filter(item => item.series === series && (series === current.series ? item.time < current.time : item.time <= current.time));
+  const group = $("compareSeries").value || groupKey(current);
+  return captures.filter(item => groupKey(item) === group &&
+    (group === groupKey(current) ? item.time < current.time : item.time <= current.time));
 }
 
-function updateCompareDates(resetCompare) {
-  const previous = [...new Set(comparisonPool().map(item => item.date))].reverse();
+function updateCompareDates(resetCompare, followSaved = false) {
+  const pool = comparisonPool();
+  const latestSaved = followSaved ? pool.findLast(item => !item.live) : null;
+  const previous = [...new Set(pool.map(item => item.date))].reverse();
   const preferred = $("compareSeries").value ? previous[0] : previous.find(day => day < current.date) || previous[0];
   populate("priorDate", [["", "No comparison"], ...previous.map(item => [item, item])],
-    resetCompare ? preferred || "" : undefined, preferred || "");
-  updateCompare(resetCompare);
+    latestSaved?.date ?? (resetCompare ? preferred || "" : undefined), preferred || "");
+  updateCompare(resetCompare, latestSaved?.id);
 }
 
-function updateCompare(reset = true) {
+function updateCompare(reset = true, id) {
   const options = comparisonPool().filter(item => item.date === $("priorDate").value);
   const sameTime = options.find(item => item.clock === current.clock);
   populate("priorCapture", [...options].reverse().map(item => [item.id, captureLabel(item)]),
-    reset ? "" : undefined, (sameTime || options.at(-1))?.id);
+    id ?? (reset ? "" : undefined), (sameTime || options.at(-1))?.id);
   $("priorCapture").disabled = !options.length;
   compare = options.find(item => item.id === $("priorCapture").value);
 }
@@ -251,7 +326,7 @@ function legend(id, series) {
   $(id).innerHTML = series.map(line => "<span><i style='background:" + line.color + "'></i>" + escapeHtml(line.name) + "</span>").join("");
 }
 
-function plot(id, series, { xFormat = fmt, yFormat = fmt, markers = [] } = {}) {
+function plot(id, series, { xFormat = fmt, yFormat = fmt, markers = [], xDomain, tickStep } = {}) {
   const canvas = $(id);
   const rect = canvas.getBoundingClientRect();
   if (!rect.width || !rect.height) return;
@@ -270,7 +345,7 @@ function plot(id, series, { xFormat = fmt, yFormat = fmt, markers = [] } = {}) {
     canvas.title = "";
     return;
   }
-  const x0 = Math.min(...points.map(point => point.x)), x1 = Math.max(...points.map(point => point.x));
+  const [x0, x1] = xDomain || [Math.min(...points.map(point => point.x)), Math.max(...points.map(point => point.x))];
   const low = Math.min(...points.map(point => point.y)), high = Math.max(...points.map(point => point.y));
   const pad = (high - low) * .085 || Math.abs(high) * .05 || .1;
   const y0 = low - pad, y1 = high + pad;
@@ -285,10 +360,13 @@ function plot(id, series, { xFormat = fmt, yFormat = fmt, markers = [] } = {}) {
     ctx.textAlign = "right"; ctx.fillStyle = "#a9bbcc";
     ctx.fillText(yFormat(value), left - 8, y + 4);
   }
-  const ticks = x0 === x1 ? 0 : W < 500 ? 3 : 5;
-  for (let i = 0; i <= ticks; i++) {
-    const x = x0 + (x1 - x0) * i / (ticks || 1);
-    ctx.textAlign = i === 0 && ticks ? "left" : i === ticks && ticks ? "right" : "center";
+  const ticks = x0 === x1 ? 0 : xDomain ? (W < 500 ? 4 : 8) : W < 500 ? 3 : 5;
+  const step = tickStep && (W < 900 ? tickStep * 2 : tickStep);
+  const tickValues = step
+    ? Array.from({ length: Math.floor((x1 - x0) / step) + 1 }, (_, i) => x0 + i * step)
+    : Array.from({ length: ticks + 1 }, (_, i) => x0 + (x1 - x0) * i / (ticks || 1));
+  for (const x of tickValues) {
+    ctx.textAlign = x === x0 && x !== x1 ? "left" : x === x1 && x !== x0 ? "right" : "center";
     ctx.fillText(xFormat(x), X(x), H - 9);
   }
   for (const marker of markers) {
@@ -335,14 +413,23 @@ function market() {
       compare ? "Prior " + fmt(vol(b[field])) + " · Δ " + signed(change) : "", color(change));
   }).join("");
   const axis = $("axis").value;
-  const lines = [current, compare].filter(Boolean).flatMap((item, index) => Object.entries(item.sides).filter(([, rows]) => rows.length).map(([side, rows]) => ({
+  const lines = [current, compare].filter(Boolean).flatMap((item, index) => ["PUT", "CALL"].map(side => ({
     name: (index ? "Compare " : "Current ") + side.toLowerCase(),
     color: hues[index + (side === "CALL" ? 2 : 0)], dash: Boolean(index),
-    data: rows.map(row => ({ x: axis === "strike" ? row.strike : vol(row[axis]), y: vol(row.iv),
-      label: labelFor(item) + " · " + side + " " + row.strike })).sort((a, b) => a.x - b.x)
-  })));
-  plot("smileChart", lines, { xFormat: axis === "strike" ? value => fmt(value, 0) : value => fmt(value, 1) + "%",
-    yFormat: value => fmt(value, 1) + "%", markers: axis === "moneyness" ? [{x: 0, color: "#627c94"}] : [] });
+    data: M.smilePoints(item, side, axis).map(point => ({
+      x: point.x, y: vol(point.iv),
+      label: labelFor(item) + " · " + side + " " + (axis === "delta" ? Math.abs(point.x) + "Δ" : fmt(point.strike, 0))
+    }))
+  }))).filter(line => line.data.some(point => finite(point.y)));
+  $("smileRange").textContent = axis === "delta"
+    ? "5Δ to 50Δ in 5Δ steps. IV is interpolated between available quotes."
+    : "Listed 50-point strikes within ±800 points of each capture’s ATM, rounded to the nearest 50.";
+  const xFormat = axis === "delta" ? value => fmt(value, 1).replace(/\.0$/, "") + "Δ" :
+    axis === "moneyness" ? value => fmt(value, 1) + "%" :
+    axis === "atm" ? value => (value > 0 ? "+" : "") + fmt(value, 0) : value => fmt(value, 0);
+  plot("smileChart", lines, { xFormat, xDomain: axis === "atm" ? [-800, 800] : axis === "delta" ? [-50, 50] : undefined,
+    tickStep: axis === "delta" ? 5 : undefined,
+    yFormat: value => fmt(value, 1) + "%", markers: axis === "atm" || axis === "moneyness" ? [{x: 0, color: "#627c94"}] : [] });
   legend("smileLegend", lines);
   const sideFilter = $("chainSide").value;
   if (view !== "market") return;
@@ -530,29 +617,36 @@ function historical() {
   const series = [{ name: metricLabel, key: "value", color: hues[0] }];
   if (allowOverlay && ["call", "both"].includes(overlay)) series.push({ name: callLabel, key: "call", color: hues[2] });
   if (allowOverlay && ["put", "both"].includes(overlay)) series.push({ name: putLabel, key: "put", color: hues[3] });
-  const lines = series.map(line => ({ ...line, data: rows.map(row => ({ x: row.item.time, y: row[line.key], label: labelFor(row.item) + " · " + line.name })) }));
+  const lines = series.map(line => ({ ...line, data: rows.map(row => ({
+    x: row.item.time, y: row[line.key], label: labelFor(row.item) + " · " + row.item.option + " · " + line.name
+  })) }));
+  const rolls = rows.filter((row, index) => index > 0 && !sameContract(row.item, rows[index - 1].item));
+  const markers = rolls.map(row => ({ x: row.item.time, color: hues[2] }));
+  if (compare) markers.push({ x: compare.time, color: hues[1] });
   const showTime = $("sample").value === "all";
   const timeZone = current.snapshot ? "UTC" : "America/Chicago";
   const timeFormat = new Intl.DateTimeFormat("en-GB", { timeZone, month: "short", day: "numeric" });
   const oneDate = rows[0]?.item.date === rows.at(-1)?.item.date;
   const clockFormat = new Intl.DateTimeFormat("en-GB", { timeZone, hour: "2-digit", minute: "2-digit" });
   plot("historyChart", lines, { xFormat: x => (showTime && oneDate ? clockFormat : timeFormat).format(x),
-    yFormat: value => fmt(value, precision(metric)), markers: compare ? [{ x: compare.time, color: hues[1] }] : [] });
-  legend("historyLegend", [...lines, ...(compare ? [{ color: hues[1], name: "Compare · " + labelFor(compare) }] : [])]);
+    yFormat: value => fmt(value, precision(metric)), markers });
+  legend("historyLegend", [...lines, ...(rolls.length ? [{ color: hues[2], name: "Contract change" }] : []),
+    ...(compare ? [{ color: hues[1], name: "Compare · " + labelFor(compare) }] : [])]);
   // Each historical row is scored using only the sampled observations before it.
   const seen = { value: [], call: [], put: [] };
-  historyRows = rows.map(row => {
+  historyRows = rows.map((row, index) => {
     const metrics = ["value", "call", "put"].flatMap(field => {
       const rank = M.stat(row[field], seen[field]);
       if (finite(row[field])) seen[field].push(row[field]);
       return [row[field] ?? null, rank.z, rank.percentile, rank.n];
     });
-    return [row.item.date, row.item.clock, ...metrics];
+    const rolled = index > 0 && !sameContract(row.item, rows[index - 1].item);
+    return [row.item.date, row.item.clock, row.item.option, rolled ? "Contract change" : "", ...metrics];
   }).reverse();
-  const headings = ["Date", "Capture", metricLabel, "Z", "Percentile", "Prior n", callLabel, "Call z", "Call percentile", "Call prior n",
+  const headings = ["Date", "Capture", "Contract", "Change", metricLabel, "Z", "Percentile", "Prior n", callLabel, "Call z", "Call percentile", "Call prior n",
     putLabel, "Put z", "Put percentile", "Put prior n"];
   $("download").dataset.headings = JSON.stringify(headings);
-  table("historyTable", headings, historyRows.map(([date, clock, ...values]) => [date, clock,
+  table("historyTable", headings, historyRows.map(([date, clock, contract, change, ...values]) => [date, clock, escapeHtml(contract), change,
     ...values.map((item, index) => index % 4 === 2 ? finite(item) ? fmt(item, 1) + "%" : "—"
       : index % 4 === 3 ? item : fmt(item, index === 0 ? precision(metric) : 2))]));
 }
@@ -561,14 +655,12 @@ function render() {
   if (!current) return;
   const offset = current.stamp.match(/([+-]\d\d:\d\d|Z)$/)?.[0];
   const a = [labelFor(current) + (offset ? " UTC" + offset.replace("Z", "+00:00") : ""), current.option, current.futures,
-    "Forward " + fmt(current.forward), current.expiry ? "Expiry " + current.expiry : "Exact expiry unavailable", current.rows.size + " quotes"].filter(Boolean);
-  if (current.snapshot) a[a.findIndex(label => label.startsWith("Forward "))] = "Futures last " + fmt(current.forward);
-  if (compare) a.push("Compare " + compare.option + " · " + labelFor(compare) + (compare.snapshot ? " · Futures last " : " · Forward ") + fmt(compare.forward));
+    referenceLabel(current) + fmt(current.forward), current.expiry ? "Expiry " + current.expiry : "Exact expiry unavailable", current.rows.size + " quotes"].filter(Boolean);
+  if (current.live) a.unshift("Live Excel · " + current.stamp.slice(11, 19) + " UTC");
+  if (compare) a.push("Compare " + compare.option + " · " + labelFor(compare) + " · " + referenceLabel(compare) + fmt(compare.forward));
   $("context").textContent = a.join(" · ");
-  const earlierSeries = !seriesCaptures.some(item => item.date < current.date) &&
-    captures.some(item => item.date < current.date && item.series !== current.series);
-  $("comparisonHelp").textContent = earlierSeries
-    ? "Earlier dates are available under a different contract. Select it in Compare DTE / series." : "";
+  $("comparisonHelp").textContent = compare
+    ? (sameContract(compare, current) ? "Same contract" : "Different contracts") : "";
   if (view === "market" || view === "both") market();
   if (view === "structures" || view === "both") structures();
   if (view === "history" || view === "both") historical();
@@ -591,8 +683,17 @@ document.querySelector(".tabs").addEventListener("click", event => {
   if (event.target.dataset.view) setView(event.target.dataset.view);
 });
 $("series").addEventListener("change", () => { updateDates(""); changeCapture(); });
-$("date").addEventListener("change", () => { updateDates($("date").value); changeCapture(); });
-$("capture").addEventListener("change", () => { updateDates($("date").value, $("capture").value); changeCapture(); });
+$("date").addEventListener("change", () => {
+  const wasLive = current?.live;
+  updateDates($("date").value, undefined, false);
+  if (current?.live && !wasLive) updateCompareDates(false, true);
+  changeCapture();
+});
+$("capture").addEventListener("change", () => {
+  const selected = captures.find(item => item.id === $("capture").value);
+  updateDates($("date").value, $("capture").value, false, Boolean(selected?.live && !current?.live));
+  changeCapture();
+});
 $("priorDate").addEventListener("change", () => { updateCompare(); render(); });
 $("compareSeries").addEventListener("change", () => { updateCompareDates(true); render(); });
 $("priorCapture").addEventListener("change", () => { updateCompare(false); render(); });
@@ -640,15 +741,22 @@ $("open").addEventListener("click", async () => {
     else if (error.name !== "AbortError") notice(error.message);
   }
 });
-for (const id of ["files", "folder"]) $(id).addEventListener("change", event => {
-  const files = event.target.files;
-  if (!files.length) return;
-  const selection = { kind: id, name: id === "folder" ? files[0].webkitRelativePath.split("/")[0] : "Selected files", files: entriesFromFiles(files, id === "folder") };
-  event.target.value = "";
-  refresh({ selection, reset: true });
-});
+let refreshPicker = null;
+for (const id of ["files", "folder"]) {
+  $(id).addEventListener("cancel", () => { refreshPicker = null; });
+  $(id).addEventListener("change", event => {
+    const files = event.target.files;
+    const reselecting = refreshPicker === id;
+    refreshPicker = null;
+    if (!files.length) return;
+    const selection = { kind: id, name: id === "folder" ? files[0].webkitRelativePath.split("/")[0] : "Selected files", files: entriesFromFiles(files, id === "folder") };
+    event.target.value = "";
+    refresh({ selection, reset: !reselecting });
+  });
+}
 $("refresh").addEventListener("click", () => {
   if (activeSource.kind === "folder" || activeSource.kind === "files") {
+    refreshPicker = activeSource.kind;
     $(activeSource.kind).click();
     return;
   }
