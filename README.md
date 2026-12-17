@@ -37,6 +37,10 @@ shared-strike chain layout and also supports the archive-style chain layout.
 Live mode reads Excel approximately every 15 seconds and holds the latest
 snapshot in browser memory. Select a saved capture for comparison. The time
 shown is the Excel read time in UTC. **Stop Live** returns to saved snapshots.
+On the hosted GitHub Pages desk, **Start Live** connects to the same Windows
+server at `127.0.0.1:8777`. Start the local server on that computer first and
+allow loopback network access if the browser prompts. Use **Choose folder** on
+the hosted desk to load saved captures for comparison.
 
 Open **ES Options Desk** from the VolSurface navigation. To start a local copy
 with an automatically refreshed capture folder, run this from the repository root:

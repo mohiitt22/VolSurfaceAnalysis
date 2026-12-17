@@ -14,6 +14,8 @@ DOCS = Path(__file__).resolve().parents[1] / "docs"
 EXTENSIONS = {".csv", ".tsv", ".txt"}
 BUCKET = re.compile(r"\d+\s*DTE", re.I)
 DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
+HOSTED_ORIGIN = "https://mohiitt22.github.io"
+LIVE_PATH = "/_chain/live"
 
 
 def is_capture(path):
@@ -62,10 +64,30 @@ def handler_for(root, live_workbook, live_sheets):
             self.end_headers()
             self.wfile.write(data)
 
+        def end_headers(self):
+            if urlsplit(self.path).path == LIVE_PATH:
+                self.send_header("Vary", "Origin")
+                if self.headers.get("Origin") == HOSTED_ORIGIN:
+                    self.send_header("Access-Control-Allow-Origin", HOSTED_ORIGIN)
+            super().end_headers()
+
+        def do_OPTIONS(self):
+            if (urlsplit(self.path).path != LIVE_PATH or self.headers.get("Origin") != HOSTED_ORIGIN or
+                    self.headers.get("Access-Control-Request-Method") != "GET" or
+                    self.headers.get("Access-Control-Request-Headers", "").strip().lower() != "x-es-live"):
+                return self.send_error(403)
+            self.send_response(204)
+            self.send_header("Access-Control-Allow-Methods", "GET")
+            self.send_header("Access-Control-Allow-Headers", "X-ES-Live")
+            self.send_header("Access-Control-Max-Age", "600")
+            self.end_headers()
+
         def do_GET(self):
             request = urlsplit(self.path)
-            if request.path == "/_chain/live":
-                if self.headers.get("X-ES-Live") != "1":
+            if request.path == LIVE_PATH:
+                if (self.headers.get("X-ES-Live") != "1" or self.headers.get("Origin") not in
+                        (None, HOSTED_ORIGIN, f"http://127.0.0.1:{self.server.server_port}",
+                         f"http://localhost:{self.server.server_port}")):
                     return self.send_error(403)
                 if not live_workbook:
                     return self.send_payload(json.dumps({"ok": False, "error": "Start the local server with --live-workbook and the workbook title."}).encode(), "application/json")

@@ -21,6 +21,7 @@ let captures = [], seriesCaptures = [], current, compare, legs = [], custom = []
 let view = "market", activeSource = { kind: "local" }, loading = false, fileCache = new Map(), historyRows = [];
 let archiveCaptures = [], liveCaptures = [], liveRun = null;
 const localDesk = ["127.0.0.1", "localhost", "[::1]"].includes(location.hostname);
+const hostedDesk = location.origin === "https://mohiitt22.github.io";
 
 function populate(id, entries, desired, fallback) {
   const element = $(id);
@@ -219,8 +220,10 @@ function liveMessage(message) {
 
 async function pollLive(run) {
   try {
-    const response = await fetch(new URL("../_chain/live", location.href), {
-      cache: "no-store", headers: { "X-ES-Live": "1" }, signal: run.controller.signal
+    const endpoint = hostedDesk ? "http://127.0.0.1:8777/_chain/live" : new URL("../_chain/live", location.href);
+    const response = await fetch(endpoint, {
+      cache: "no-store", headers: { "X-ES-Live": "1" }, signal: run.controller.signal,
+      ...(hostedDesk ? { targetAddressSpace: "loopback", credentials: "omit" } : {})
     });
     if (!response.ok) throw new Error("Live Excel endpoint unavailable. Check the local desk server.");
     const data = await response.json();
@@ -243,14 +246,18 @@ async function pollLive(run) {
     liveMessage("Excel read " + data.readAt.slice(11, 19) + " UTC · " + buckets +
       (data.notes.length ? " · " + data.notes.join(" | ") : ""));
   } catch (error) {
-    if (liveRun === run) liveMessage("Live Excel: " + error.message +
-      (liveCaptures.length ? " Showing the last successful read." : ""));
+    if (liveRun === run) {
+      const message = hostedDesk && error instanceof TypeError
+        ? "Start the local ES desk server and allow loopback network access for this site in your browser."
+        : error.message;
+      liveMessage("Live Excel: " + message + (liveCaptures.length ? " Showing the last successful read." : ""));
+    }
   } finally {
     if (liveRun === run) run.timer = setTimeout(() => pollLive(run), 15_000);
   }
 }
 
-$("liveToggle").hidden = !localDesk;
+$("liveToggle").hidden = !localDesk && !hostedDesk;
 $("liveToggle").addEventListener("click", () => {
   if (liveRun) {
     clearTimeout(liveRun.timer);
